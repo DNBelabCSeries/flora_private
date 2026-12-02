@@ -18,6 +18,7 @@ From: flora-base-ubuntu22.04.sif
     apt-get update
     apt-get install -y --no-install-recommends \
         ca-certificates \
+        binutils \
         bzip2 \
         tar \
         gzip
