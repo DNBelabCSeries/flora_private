@@ -157,7 +157,8 @@ dist/Flora-<version>-linux-x86_64.tar.gz
 dist/Flora-<version>-linux-x86_64.tar.gz.sha256
 ```
 
-`BUILD_INFO.txt` inside the release records the required glibc version. Build
+`BUILD_INFO.txt` inside the release records the Flora version and the required
+glibc version. Build
 on a compatible Linux host; macOS cannot produce this release with this script.
 An optional `FLORA_MAX_GLIBC=2.34` prefix rejects builds requiring newer symbols;
 it does not lower the binary's glibc requirement. For older hosts, use a
@@ -176,6 +177,9 @@ verify the executable independently:
 ./flora setup-tools
 cat BUILD_INFO.txt
 ```
+
+For this release, `./flora --version` should print `flora 0.1.3`. Check the
+executable you will use for analysis, especially if you have older copies.
 
 Also run a representative dataset before release. Help commands verify the CLI,
 not the correctness of analysis results. The archive should contain only one
@@ -277,8 +281,8 @@ barcode/UMI extraction and cell assignment. Run `flora glycine` with
    public repository. Upload `.tar.gz` and `.sha256` as Release assets; an SIF
    and its checksum are optional assets.
 
-Use the same version for the tag and title, for example `v0.1.2` and
-`Flora v0.1.2`. Do not commit archives, SIF images, Docker tar files, Miniforge
+Use the same version for the tag and title, for example `v0.1.3` and
+`Flora v0.1.3`. Do not commit archives, SIF images, Docker tar files, Miniforge
 installers, or `dist/` to Git. Never copy private `src/`, `scripts/`, `vendor/`,
 Cargo files, tests, or packaging code to the public repository. A compiled
 executable is not encryption and may still be reverse engineered.

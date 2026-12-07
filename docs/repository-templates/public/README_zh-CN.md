@@ -50,7 +50,7 @@ Flora-<version>-linux-x86_64.tar.gz.sha256
 将 `version` 设为实际下载的版本号，校验压缩包后再解压。
 
 ```bash
-version=0.1.2
+version=0.1.3
 archive="Flora-${version}-linux-x86_64.tar.gz"
 sha256sum -c "${archive}.sha256" &&
   tar -xzf "$archive" &&
@@ -82,6 +82,9 @@ bedtools --version
 ./flora mixed --help
 ./flora glycine --help
 ```
+
+此发行包的 `./flora --version` 应输出 `flora 0.1.3`。如果保留了旧版本，
+请用本次分析实际调用的可执行文件检查版本。发行包内的 `BUILD_INFO.txt` 也记录了版本。
 
 `./flora setup-tools` 自动下载 Bonefish CPU 0.5.0 并构建 StringTie 2.2.2
 same-start 补丁版。安装时按随包提供的 `runtime-tools.json` 校验各归档的
@@ -131,17 +134,17 @@ cd flora_singularity_build
 
 打开 [GitHub Releases](https://github.com/brilliantlee2/Flora/releases)，下载与
 `Flora.def` 版本一致的压缩包和校验文件，并保存到 `flora_singularity_build`
-目录。以下命令使用与配套 `Flora.def` 一致的 0.1.2 版本。
+目录。以下命令使用与配套 `Flora.def` 一致的 0.1.3 版本。
 
 ```text
-Flora-0.1.2-linux-x86_64.tar.gz
-Flora-0.1.2-linux-x86_64.tar.gz.sha256
+Flora-0.1.3-linux-x86_64.tar.gz
+Flora-0.1.3-linux-x86_64.tar.gz.sha256
 ```
 
 进入构建目录后验证压缩包：
 
 ```bash
-sha256sum -c Flora-0.1.2-linux-x86_64.tar.gz.sha256
+sha256sum -c Flora-0.1.3-linux-x86_64.tar.gz.sha256
 ```
 
 构建 SIF 时不需要解压这个压缩包，`Flora.def` 会自动将其复制并解压到镜像中。
@@ -192,8 +195,8 @@ curl -L --fail --retry 5 --retry-delay 5 \
 
 ```text
 Flora.def
-Flora-0.1.2-linux-x86_64.tar.gz
-Flora-0.1.2-linux-x86_64.tar.gz.sha256
+Flora-0.1.3-linux-x86_64.tar.gz
+Flora-0.1.3-linux-x86_64.tar.gz.sha256
 Miniforge3-Linux-x86_64.sh
 flora-base-ubuntu22.04.sif
 ```
@@ -205,11 +208,11 @@ flora-base-ubuntu22.04.sif
 ```bash
 env -u LD_LIBRARY_PATH \
 singularity build --fakeroot \
-  Flora-0.1.2-linux-x86_64.sif \
+  Flora-0.1.3-linux-x86_64.sif \
   Flora.def
 
-singularity test --cleanenv Flora-0.1.2-linux-x86_64.sif
-singularity run --cleanenv Flora-0.1.2-linux-x86_64.sif --version
+singularity test --cleanenv Flora-0.1.3-linux-x86_64.sif
+singularity run --cleanenv Flora-0.1.3-linux-x86_64.sif --version  # 应输出 flora 0.1.3
 ```
 
 真实数据运行时显式绑定输入、参考和输出所在目录，例如：
@@ -217,7 +220,7 @@ singularity run --cleanenv Flora-0.1.2-linux-x86_64.sif --version
 ```bash
 singularity run --cleanenv \
   --bind /data:/data \
-  Flora-0.1.2-linux-x86_64.sif \
+  Flora-0.1.3-linux-x86_64.sif \
   --fastq /data/sample.fastq.gz \
   --barcode-list-10bp /data/BC_1536.txt \
   --ref-dir /data/GRCh38_flora \

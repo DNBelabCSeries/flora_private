@@ -77,6 +77,7 @@ rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/licenses"
 install -m 0755 "${BUILD_BIN}" "${STAGE_DIR}/flora"
 {
+  printf 'flora_version=%s\n' "${VERSION}"
   printf 'target=%s\n' "${RUST_TARGET}"
   printf 'rustc=%s\n' "$(rustc --version)"
   printf 'required_glibc=%s\n' "${REQUIRED_GLIBC_VERSION:-unknown}"
