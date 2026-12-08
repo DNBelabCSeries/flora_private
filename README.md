@@ -180,7 +180,7 @@ verify the executable independently:
 cat BUILD_INFO.txt
 ```
 
-For this release, `./flora --version` should print `flora 0.1.3`. Check the
+For this release, `./flora --version` should print `flora 0.1.4`. Check the
 executable you will use for analysis, especially if you have older copies.
 
 Also run a representative dataset before release. Help commands verify the CLI,
@@ -283,8 +283,8 @@ barcode/UMI extraction and cell assignment. Run `flora glycine` with
    public repository. Upload `.tar.gz` and `.sha256` as Release assets; an SIF
    and its checksum are optional assets.
 
-Use the same version for the tag and title, for example `v0.1.3` and
-`Flora v0.1.3`. Do not commit archives, SIF images, Docker tar files, Miniforge
+Use the same version for the tag and title, for example `v0.1.4` and
+`Flora v0.1.4`. Do not commit archives, SIF images, Docker tar files, Miniforge
 installers, or `dist/` to Git. Never copy private `src/`, `scripts/`, `vendor/`,
 Cargo files, tests, or packaging code to the public repository. A compiled
 executable is not encryption and may still be reverse engineered.

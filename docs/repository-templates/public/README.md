@@ -51,7 +51,7 @@ Flora-<version>-linux-x86_64.tar.gz.sha256
 Set `version` to the downloaded version. Verify the archive before extracting it.
 
 ```bash
-version=0.1.3
+version=0.1.4
 archive="Flora-${version}-linux-x86_64.tar.gz"
 sha256sum -c "${archive}.sha256" &&
   tar -xzf "$archive" &&
@@ -84,7 +84,7 @@ bedtools --version
 ./flora glycine --help
 ```
 
-For this release, `./flora --version` should print `flora 0.1.3`. Check the
+For this release, `./flora --version` should print `flora 0.1.4`. Check the
 executable you will use for analysis, especially if you have older copies. The
 version is also recorded in the archive's `BUILD_INFO.txt`.
 
@@ -142,17 +142,17 @@ Run the remaining commands from this directory.
 Open [GitHub Releases](https://github.com/brilliantlee2/Flora/releases), download
 the archive and checksum matching the version referenced by `Flora.def`, and
 save or copy both files into the new `flora_singularity_build` directory. These
-commands use version 0.1.3, which matches the accompanying `Flora.def`:
+commands use version 0.1.4, which matches the accompanying `Flora.def`:
 
 ```text
-Flora-0.1.3-linux-x86_64.tar.gz
-Flora-0.1.3-linux-x86_64.tar.gz.sha256
+Flora-0.1.4-linux-x86_64.tar.gz
+Flora-0.1.4-linux-x86_64.tar.gz.sha256
 ```
 
 Verify the archive from inside the build directory:
 
 ```bash
-sha256sum -c Flora-0.1.3-linux-x86_64.tar.gz.sha256
+sha256sum -c Flora-0.1.4-linux-x86_64.tar.gz.sha256
 ```
 
 Do not extract the archive for the SIF build. `Flora.def` copies and extracts it
@@ -206,8 +206,8 @@ The `flora_singularity_build` directory should now contain at least:
 
 ```text
 Flora.def
-Flora-0.1.3-linux-x86_64.tar.gz
-Flora-0.1.3-linux-x86_64.tar.gz.sha256
+Flora-0.1.4-linux-x86_64.tar.gz
+Flora-0.1.4-linux-x86_64.tar.gz.sha256
 Miniforge3-Linux-x86_64.sh
 flora-base-ubuntu22.04.sif
 ```
@@ -220,11 +220,11 @@ actual SIF build inputs.
 ```bash
 env -u LD_LIBRARY_PATH \
 singularity build --fakeroot \
-  Flora-0.1.3-linux-x86_64.sif \
+  Flora-0.1.4-linux-x86_64.sif \
   Flora.def
 
-singularity test --cleanenv Flora-0.1.3-linux-x86_64.sif
-singularity run --cleanenv Flora-0.1.3-linux-x86_64.sif --version  # Expected: flora 0.1.3
+singularity test --cleanenv Flora-0.1.4-linux-x86_64.sif
+singularity run --cleanenv Flora-0.1.4-linux-x86_64.sif --version  # Expected: flora 0.1.4
 ```
 
 Bind the directories containing inputs, references, and outputs for a real run:
@@ -232,7 +232,7 @@ Bind the directories containing inputs, references, and outputs for a real run:
 ```bash
 singularity run --cleanenv \
   --bind /data:/data \
-  Flora-0.1.3-linux-x86_64.sif \
+  Flora-0.1.4-linux-x86_64.sif \
   --fastq /data/sample.fastq.gz \
   --barcode-list-10bp /data/BC_1536.txt \
   --ref-dir /data/GRCh38_flora \

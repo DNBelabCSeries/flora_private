@@ -12,7 +12,7 @@
 - 能联网下载 Ubuntu 软件包、Conda 依赖和 [固定版本工具归档](../runtime-tools.json)。
 - 仅从 Docker 镜像准备基础镜像时需要 Docker；也可以直接复制已有的基础 SIF。
 
-以下示例对应当前定义文件的 0.1.3 版本。其他版本需要同步修改定义文件中的
+以下示例对应当前定义文件的 0.1.4 版本。其他版本需要同步修改定义文件中的
 版本标签、压缩包名称和下面的命令。基础系统为 Ubuntu 22.04（glibc 2.35）；
 请检查发行包 `BUILD_INFO.txt` 中的 `required_glibc` 不高于容器内版本。
 构建 SIF 时不需要激活 Flora Conda 环境。
@@ -23,7 +23,7 @@
 
 ```bash
 mkdir -p singularity_build
-cp dist/Flora-0.1.3-linux-x86_64.tar.gz singularity_build/
+cp dist/Flora-0.1.4-linux-x86_64.tar.gz singularity_build/
 cp packaging/singularity/Flora.def singularity_build/
 cd singularity_build
 ```
@@ -64,7 +64,7 @@ curl -L --fail --retry 5 --retry-delay 5 \
 
 ```text
 Flora.def
-Flora-0.1.3-linux-x86_64.tar.gz
+Flora-0.1.4-linux-x86_64.tar.gz
 Miniforge3-Linux-x86_64.sh
 flora-base-ubuntu22.04.sif
 ```
@@ -77,16 +77,16 @@ StringTie 2.2.2 same-start 版。两者都安装到镜像内的 `/opt/flora/tool
 ```bash
 env -u LD_LIBRARY_PATH \
 singularity build --fakeroot \
-  Flora-0.1.3-linux-x86_64.sif \
+  Flora-0.1.4-linux-x86_64.sif \
   Flora.def
 
-singularity run --cleanenv Flora-0.1.3-linux-x86_64.sif --version  # 应输出 flora 0.1.3
-singularity run --cleanenv Flora-0.1.3-linux-x86_64.sif --help
-singularity test --cleanenv Flora-0.1.3-linux-x86_64.sif
+singularity run --cleanenv Flora-0.1.4-linux-x86_64.sif --version  # 应输出 flora 0.1.4
+singularity run --cleanenv Flora-0.1.4-linux-x86_64.sif --help
+singularity test --cleanenv Flora-0.1.4-linux-x86_64.sif
 
-sha256sum Flora-0.1.3-linux-x86_64.sif \
-  > Flora-0.1.3-linux-x86_64.sif.sha256
-sha256sum -c Flora-0.1.3-linux-x86_64.sif.sha256
+sha256sum Flora-0.1.4-linux-x86_64.sif \
+  > Flora-0.1.4-linux-x86_64.sif.sha256
+sha256sum -c Flora-0.1.4-linux-x86_64.sif.sha256
 ```
 
 每条命令成功后再继续。定义文件中的 `%test` 会检查 Python 包导入、必要的
@@ -105,7 +105,7 @@ sha256sum -c Flora-0.1.3-linux-x86_64.sif.sha256
 ```bash
 singularity run --cleanenv \
   --bind /data:/data \
-  Flora-0.1.3-linux-x86_64.sif \
+  Flora-0.1.4-linux-x86_64.sif \
   --fastq-dir /data/sample_fastq_dir \
   --barcode-list-10bp /data/BC_1536.txt \
   --ref-dir /data/GRCh38_flora \

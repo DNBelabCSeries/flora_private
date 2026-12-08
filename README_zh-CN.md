@@ -162,7 +162,7 @@ Python 3.11 运行环境，独立检查：
 cat BUILD_INFO.txt
 ```
 
-此发行包的 `./flora --version` 应输出 `flora 0.1.3`。如果保留了旧版本，
+此发行包的 `./flora --version` 应输出 `flora 0.1.4`。如果保留了旧版本，
 请用本次分析实际调用的可执行文件检查版本。
 
 发版前还应运行代表性数据；帮助命令只能验证 CLI，不能证明分析结果正确。
@@ -256,7 +256,7 @@ nohup ./flora \
 4. 将 `docs/repository-templates/public/` 中审核后的文件同步到公开仓库。
    `.tar.gz` 和 `.sha256` 作为 Release 附件上传；SIF 和校验文件为可选附件。
 
-Tag 与标题使用同一版本，例如 `v0.1.3` 和 `Flora v0.1.3`。
+Tag 与标题使用同一版本，例如 `v0.1.4` 和 `Flora v0.1.4`。
 不要将压缩包、SIF、Docker tar、Miniforge 安装器或 `dist/` 提交到 Git。
 不要向公开仓库复制私有的 `src/`、`scripts/`、`vendor/`、Cargo 文件、测试和打包代码。
 编译后的可执行文件并非加密，仍可能被逆向。
