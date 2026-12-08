@@ -1,11 +1,11 @@
 use std::cmp::min;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::fastq::FastqRecord;
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct PutativeRow {
     pub read_id: String,
     pub putative_bc: String,
@@ -23,7 +23,7 @@ pub struct PutativeRow {
     pub umi_fixed_locs_5p: Option<isize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CorrectedRead {
     pub read_id: String,
     pub putative_umi: String,

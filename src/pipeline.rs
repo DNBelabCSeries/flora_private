@@ -10,7 +10,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::barcode::{
@@ -21,6 +21,12 @@ use crate::barcode::{
 use crate::fastq::{for_each_fastq_batch, write_fastq_record};
 use crate::read_qc::ReadQcAccumulator;
 use crate::trim_cache::{CachedTrimBounds, TrimCache};
+
+mod row_spool;
+mod umi_spill;
+
+use row_spool::RowSpool;
+use umi_spill::UmiSpill;
 
 #[derive(Clone, Debug)]
 pub struct PipelineConfig {
@@ -129,7 +135,7 @@ pub struct CellReadStat {
     pub n_reads: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct CleanRead {
     read_id: String,
     putative_umi: String,
@@ -194,15 +200,37 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
 
     println!("[Flora] Step 1/7: streaming FASTQ and extracting putative 3p/5p barcode tables");
     let step_t0 = Instant::now();
-    let cache_dir = std::env::var_os("FLORA_TRIM_CACHE_DIR")
+    let scratch_root = std::env::var_os("FLORA_TRIM_CACHE_DIR")
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config.out_dir.clone());
+    fs::create_dir_all(&scratch_root)?;
+    let scratch_dir = tempfile::Builder::new()
+        .prefix("flora-upstream-")
+        .tempdir_in(&scratch_root)
+        .with_context(|| format!("create upstream scratch under {}", scratch_root.display()))?;
+    let scratch = scratch_dir.path();
+    println!(
+        "[Flora] Barcode/UMI scratch directory: {}",
+        scratch.display()
+    );
+    let debug_dir = (config.save_intermediate || config.save_correction_maps)
+        .then(|| tempfile::tempdir_in(&config.out_dir))
+        .transpose()?;
+    let debug_path = debug_dir.as_ref().map(tempfile::TempDir::path);
     let mut trim_cache = config
         .alignment_fastq
         .as_ref()
-        .map(|_| TrimCache::new(cache_dir.as_deref()))
+        .map(|_| TrimCache::new(Some(scratch)))
         .transpose()?;
-    let (putative, read_qc) = extract_putative_rows(
+    let mut putative = RowSpool::new(scratch)?;
+    let mut raw3 = HashMap::default();
+    let mut raw5 = HashMap::default();
+    let putative_debug_path = debug_path.filter(|_| config.save_intermediate);
+    let mut putative_csv = putative_debug_path
+        .map(|dir| csv::Writer::from_path(dir.join("putative_bc.csv")))
+        .transpose()?;
+    let read_qc = extract_putative_rows(
         &config.fastq_fns,
         config.batch_size,
         &bc_fixed_3p,
@@ -210,23 +238,37 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
         &bc_fixed_5p,
         &umi_fixed_5p,
         trim_cache.as_mut(),
+        |rows| {
+            for row in rows {
+                count_high_quality(&mut raw3, &row, true, config.min_q);
+                count_high_quality(&mut raw5, &row, false, config.min_q);
+                if let Some(writer) = &mut putative_csv {
+                    writer.serialize(&row)?;
+                }
+                putative.push(&row)?;
+            }
+            Ok(())
+        },
     )?;
     read_qc.write_outputs(
         &config.out_dir.join("read_qc_summary.json"),
         &config.out_dir.join("full_length_fastq_count.txt"),
         300,
     )?;
-    if config.save_intermediate {
-        write_csv(config.out_dir.join("putative_bc.csv"), &putative)?;
+    if let (Some(dir), Some(mut writer)) = (putative_debug_path, putative_csv) {
+        writer.flush()?;
+        drop(writer);
+        fs::rename(
+            dir.join("putative_bc.csv"),
+            config.out_dir.join("putative_bc.csv"),
+        )?;
     }
     log_step_elapsed(1, 7, step_t0);
 
-    println!("[Flora] Step 2/7: reading whitelists and counting high-quality barcodes");
+    println!("[Flora] Step 2/7: selecting observed barcode whitelists from high-quality counts");
     let step_t0 = Instant::now();
     let full_wl3 = read_whitelist(&config.full_bc_whitelist_3p, config.revcomp_whitelist)?;
     let full_wl5 = read_whitelist(&config.full_bc_whitelist_5p, config.revcomp_whitelist)?;
-    let raw3 = count_high_quality(&putative, true, config.min_q);
-    let raw5 = count_high_quality(&putative, false, config.min_q);
     write_counts(config.out_dir.join("barcode_counts_3p.tsv"), &raw3)?;
     write_counts(config.out_dir.join("barcode_counts_5p.tsv"), &raw5)?;
     let observed_wl3 = select_observed_whitelist(&raw3, &full_wl3, config.exp_cells);
@@ -235,6 +277,10 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
     write_lines(config.out_dir.join("whitelist_5p.csv"), &observed_wl5)?;
     write_lines(config.out_dir.join("empty_bc_list_3p.csv"), &[])?;
     write_lines(config.out_dir.join("empty_bc_list_5p.csv"), &[])?;
+    drop(raw3);
+    drop(raw5);
+    drop(full_wl3);
+    drop(full_wl5);
     log_step_elapsed(2, 7, step_t0);
 
     println!("[Flora] Step 3/7: correcting reads with unique-barcode caches");
@@ -242,108 +288,40 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
     let phase_t0 = Instant::now();
     let wl3: HashSet<String> = observed_wl3.into_iter().collect();
     let wl5: HashSet<String> = observed_wl5.into_iter().collect();
-    let wl3_index = BarcodeIndex::with_max_ed(wl3.into_iter(), config.max_ed);
-    let wl5_index = BarcodeIndex::with_max_ed(wl5.into_iter(), config.max_ed);
+    let wl3_index = BarcodeIndex::with_max_ed(wl3, config.max_ed);
+    let wl5_index = BarcodeIndex::with_max_ed(wl5, config.max_ed);
     println!(
         "[timing] barcode_correction.build_indexes: {:.2}s",
         phase_t0.elapsed().as_secs_f64()
     );
-    let phase_t0 = Instant::now();
-    let correction_cache_3p =
-        build_correction_cache(&putative, true, &wl3_index, config.max_ed, config.min_q);
-    println!(
-        "[timing] barcode_correction.cache_3p: {:.2}s",
-        phase_t0.elapsed().as_secs_f64()
-    );
-    let phase_t0 = Instant::now();
-    let correction_cache_5p =
-        build_correction_cache(&putative, false, &wl5_index, config.max_ed, config.min_q);
-    println!(
-        "[timing] barcode_correction.cache_5p: {:.2}s",
-        phase_t0.elapsed().as_secs_f64()
-    );
-    let phase_t0 = Instant::now();
-    let corrected: Vec<CorrectedRead> = putative
-        .par_iter()
-        .map(|row| {
-            correct_from_caches(
-                row,
-                &correction_cache_3p,
-                &correction_cache_5p,
-                config.min_q,
-            )
-        })
-        .collect();
-    println!(
-        "[timing] barcode_correction.materialize_reads: {:.2}s",
-        phase_t0.elapsed().as_secs_f64()
-    );
-    let phase_t0 = Instant::now();
-    if config.save_intermediate {
-        write_corrected(config.out_dir.join("BC_corrected.csv"), &corrected)?;
-    }
-    if config.save_intermediate || config.save_correction_maps {
-        write_correction_map(
-            config.out_dir.join("correction_map_3p.tsv"),
-            "3p",
-            &putative,
-            &corrected,
-        )?;
-        write_correction_map(
-            config.out_dir.join("correction_map_5p.tsv"),
-            "5p",
-            &putative,
-            &corrected,
-        )?;
-        println!(
-            "[timing] barcode_correction.write_maps: {:.2}s",
-            phase_t0.elapsed().as_secs_f64()
-        );
-    } else {
-        println!("[timing] barcode_correction.write_maps: skipped");
-    }
-    let reads_total = putative.len();
-    let reads_demultiplexed = corrected
-        .iter()
-        .filter(|r| !r.bc3_corrected.is_empty() || !r.bc5_corrected.is_empty())
-        .count();
-    let barcode_validity_stats = summarize_barcode_validity(&corrected);
-    drop(correction_cache_3p);
-    drop(correction_cache_5p);
+    let (mut corrected, first_pair_counts, barcode_validity_stats) = correct_spooled_reads(
+        config,
+        scratch,
+        debug_path,
+        &mut putative,
+        &wl3_index,
+        &wl5_index,
+    )?;
+    drop(debug_dir);
+    drop(putative);
     drop(wl3_index);
     drop(wl5_index);
-    drop(raw3);
-    drop(raw5);
-    drop(full_wl3);
-    drop(full_wl5);
-    drop(putative);
+    let reads_total = barcode_validity_stats.total_rows;
+    let reads_demultiplexed = barcode_validity_stats.valid_any_n;
     log_step_elapsed(3, 7, step_t0);
 
     println!("[Flora] Step 4/7: filtering corrected reads and stripping fixed barcode sequence");
     let step_t0 = Instant::now();
-    let clean_pre_pair = filter_corrected_into_clean(
-        corrected,
-        config.pair_min,
-        config.auto_pair_min_floor,
-        config.auto_pair_min_quantile,
-    );
-    let filtered_rows = clean_pre_pair.len();
-    let trimmed_barcode_uniques = summarize_trimmed_barcode_uniques(&clean_pre_pair);
-    let (clean, pair_counts, pair_stats, _prune_stats) = filter_pairs_three_stage(
-        clean_pre_pair,
-        config.pair_min,
-        config.auto_pair_min_floor,
-        config.auto_pair_min_quantile,
-        config.top1_alpha,
-        config.top1_alpha_umi,
-        config.require_pass_both_ends,
-        config.drop_umi_a_ratio_gt,
-    );
+    let (mut clean_candidates, filtered_rows, trimmed_barcode_uniques, pair_counts, pair_stats) =
+        filter_spooled_reads(config, scratch, &mut corrected, first_pair_counts)?;
+    drop(corrected);
     log_step_elapsed(4, 7, step_t0);
 
     println!("[Flora] Step 5/7: writing clean read and pair tables");
     let step_t0 = Instant::now();
-    write_csv(config.out_dir.join("ReadIDs_UMI_BC_clean.csv"), &clean)?;
+    let clean_path = config.out_dir.join("ReadIDs_UMI_BC_clean.csv");
+    let clean_reads_rows = write_clean_reads(&clean_path, &mut clean_candidates, &pair_counts)?;
+    drop(clean_candidates);
     write_csv(config.out_dir.join("pair_counts_kept.csv"), &pair_counts)?;
     log_step_elapsed(5, 7, step_t0);
 
@@ -359,7 +337,7 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
         !config.skip_matched_fastq || !config.skip_unmatched_fastq || !config.skip_cell_fastq;
     let assignment = write_assignments(
         config.out_dir.join("read_assigned_cell.csv"),
-        &clean,
+        &clean_path,
         &barcode_to_cell,
         &top1_dominance,
         config.dominance_min,
@@ -367,7 +345,6 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
         config.min_reads_per_cell,
         need_assigned_ids,
     )?;
-    let clean_reads_rows = clean.len();
     let cell_read_stats = collect_cell_stats(&assignment.cell_counts);
     write_cell_stats(config.out_dir.join("cell_read_stats.csv"), &cell_read_stats)?;
     let kept_cells: HashSet<&str> = assignment.cell_counts.keys().map(String::as_str).collect();
@@ -402,7 +379,7 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
             &config.fastq_fns,
             config.batch_size,
             path,
-            &clean,
+            (read_clean(&clean_path)?, clean_reads_rows),
             &bc_fixed_3p,
             &umi_fixed_3p,
             &bc_fixed_5p,
@@ -439,7 +416,6 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
             true,
         )?;
     }
-    drop(clean);
     log_step_elapsed(7, 7, step_t0);
 
     Ok(PipelineSummary {
@@ -478,12 +454,10 @@ fn extract_putative_rows(
     bc_fixed_5p: &str,
     umi_fixed_5p: &str,
     mut trim_cache: Option<&mut TrimCache>,
-) -> Result<(Vec<PutativeRow>, ReadQcAccumulator)> {
-    let mut putative = Vec::new();
+    mut consume_rows: impl FnMut(Vec<PutativeRow>) -> Result<()>,
+) -> Result<ReadQcAccumulator> {
     let mut read_qc = ReadQcAccumulator::new();
     for_each_fastq_batch(paths, batch_size, |batch| {
-        // Retain the original whole-batch growth policy, not 512-row growth steps.
-        putative.reserve(batch.len());
         let cache_enabled = trim_cache.is_some();
         let chunks: Vec<_> = batch
             .par_chunks(512)
@@ -504,9 +478,9 @@ fn extract_putative_rows(
             })
             .collect();
         // Indexed parallel chunks are merged in FASTQ order, including QC floats.
-        for (mut rows, qc, bounds) in chunks {
+        for (rows, qc, bounds) in chunks {
             read_qc.merge(qc);
-            putative.append(&mut rows);
+            consume_rows(rows)?;
             if let Some(cache) = trim_cache.as_deref_mut() {
                 for entry in bounds {
                     cache.write_entry(entry)?;
@@ -515,7 +489,7 @@ fn extract_putative_rows(
         }
         Ok(())
     })?;
-    Ok((putative, read_qc))
+    Ok(read_qc)
 }
 
 fn write_csv<T: Serialize>(path: PathBuf, rows: &[T]) -> Result<()> {
@@ -554,7 +528,7 @@ fn write_alignment_fastq(
     paths: &[PathBuf],
     batch_size: usize,
     path: &Path,
-    clean_reads: &[CleanRead],
+    clean_reads: (impl Iterator<Item = Result<CleanRead>>, usize),
     bc_fixed_3p: &str,
     umi_fixed_3p: &str,
     bc_fixed_5p: &str,
@@ -606,7 +580,7 @@ fn write_alignment_fastq_records<W: Write>(
     paths: &[PathBuf],
     batch_size: usize,
     path: &Path,
-    clean_reads: &[CleanRead],
+    clean_reads: (impl Iterator<Item = Result<CleanRead>>, usize),
     bc_fixed_3p: &str,
     umi_fixed_3p: &str,
     bc_fixed_5p: &str,
@@ -614,7 +588,9 @@ fn write_alignment_fastq_records<W: Write>(
     writer: &mut W,
     mut trim_cache: Option<&mut dyn Read>,
 ) -> Result<()> {
-    let mut target_index = 0usize;
+    let (mut clean_rows, expected) = clean_reads;
+    let mut target = clean_rows.next().transpose()?;
+    let mut matched = 0usize;
     let mut trim_fallbacks = 0usize;
     let started = Instant::now();
     let mut output_elapsed = std::time::Duration::ZERO;
@@ -623,31 +599,27 @@ fn write_alignment_fastq_records<W: Write>(
     for_each_fastq_batch(paths, batch_size, |batch| {
         let output_started = Instant::now();
         for rec in &batch {
-            let Some(target) = clean_reads.get(target_index) else {
+            let Some(row) = target.as_ref() else {
                 break;
             };
             let cached_bounds = trim_cache
                 .as_deref_mut()
                 .map(CachedTrimBounds::read_from)
                 .transpose()?;
-            if rec.id != target.read_id {
+            if rec.id != row.read_id {
                 continue;
             }
 
             let bounds = if let Some(bounds) = cached_bounds {
-                bounds.bounds(
-                    rec.seq.len(),
-                    !target.bc3n.is_empty(),
-                    !target.bc5n.is_empty(),
-                )
+                bounds.bounds(rec.seq.len(), !row.bc3n.is_empty(), !row.bc5n.is_empty())
             } else {
                 let putative =
                     extract_putative(rec, bc_fixed_3p, umi_fixed_3p, bc_fixed_5p, umi_fixed_5p);
                 cdna_trim_bounds(
                     &putative,
                     rec.seq.len(),
-                    !target.bc3n.is_empty(),
-                    !target.bc5n.is_empty(),
+                    !row.bc3n.is_empty(),
+                    !row.bc5n.is_empty(),
                 )
             };
             let (start, end) = match bounds {
@@ -685,17 +657,17 @@ fn write_alignment_fastq_records<W: Write>(
                 &rec.seq[start..end],
                 &rec.qual[start..end]
             )?;
-            target_index += 1;
+            matched += 1;
+            target = clean_rows.next().transpose()?;
         }
         output_elapsed += output_started.elapsed();
         Ok(())
     })?;
     println!("[timing] cdna_fastq.input_decode: {:.2}s; trim_write_backpressure: {:.2}s; cached_bounds: {cached}",
         started.elapsed().saturating_sub(output_elapsed).as_secs_f64(), output_elapsed.as_secs_f64());
-    if target_index != clean_reads.len() {
+    if matched != expected || target.is_some() {
         anyhow::bail!(
-            "only matched {target_index} of {} clean reads while writing {}",
-            clean_reads.len(),
+            "only matched {matched} of {expected} clean reads while writing {}",
             path.display()
         );
     }
@@ -708,27 +680,24 @@ fn write_alignment_fastq_records<W: Write>(
     Ok(())
 }
 
-fn write_corrected(path: PathBuf, rows: &[CorrectedRead]) -> Result<()> {
-    let mut writer = csv::Writer::from_path(path)?;
+const CORRECTED_HEADER: [&str; 6] = [
+    "read_id",
+    "putative_umi",
+    "strand",
+    "BC3_corrected",
+    "BC5_corrected",
+    "putative_umi_5p",
+];
+
+fn write_corrected_row<W: Write>(writer: &mut csv::Writer<W>, r: &CorrectedRead) -> Result<()> {
     writer.write_record([
-        "read_id",
-        "putative_umi",
-        "strand",
-        "BC3_corrected",
-        "BC5_corrected",
-        "putative_umi_5p",
+        r.read_id.as_str(),
+        r.putative_umi.as_str(),
+        "+",
+        r.bc3_corrected.as_str(),
+        r.bc5_corrected.as_str(),
+        r.putative_umi_5p.as_str(),
     ])?;
-    for r in rows {
-        writer.write_record([
-            &r.read_id,
-            &r.putative_umi,
-            "+",
-            &r.bc3_corrected,
-            &r.bc5_corrected,
-            &r.putative_umi_5p,
-        ])?;
-    }
-    writer.flush()?;
     Ok(())
 }
 
@@ -753,50 +722,135 @@ fn final_corrected_20bp_for_side(side: &str, corrected: &str) -> String {
     }
 }
 
-fn write_correction_map(
-    path: PathBuf,
-    side: &str,
-    putative: &[PutativeRow],
-    corrected: &[CorrectedRead],
+const CORRECTION_MAP_HEADER: [&str; 6] = [
+    "read_id",
+    "side",
+    "putative_barcode",
+    "corrected_barcode",
+    "status",
+    "final_corrected_20bp",
+];
+
+fn write_correction_map_row<W: Write>(
+    writer: &mut csv::Writer<W>,
+    is_3p: bool,
+    p: &PutativeRow,
+    c: &CorrectedRead,
 ) -> Result<()> {
-    let file = File::create(&path).with_context(|| format!("write {}", path.display()))?;
-    write_correction_map_to_writer(file, side, putative, corrected)
+    let (side, putative_barcode, corrected_barcode) = if is_3p {
+        ("3p", p.putative_bc.as_str(), c.bc3_corrected.as_str())
+    } else {
+        ("5p", p.putative_bc_5p.as_str(), c.bc5_corrected.as_str())
+    };
+    let status = correction_status(putative_barcode, corrected_barcode);
+    let final_corrected = final_corrected_20bp_for_side(side, corrected_barcode);
+    writer.write_record([
+        p.read_id.as_str(),
+        side,
+        putative_barcode,
+        corrected_barcode,
+        status.as_str(),
+        final_corrected.as_str(),
+    ])?;
+    Ok(())
 }
 
-fn write_correction_map_to_writer<W: Write>(
-    writer: W,
-    side: &str,
-    putative: &[PutativeRow],
-    corrected: &[CorrectedRead],
-) -> Result<()> {
-    let mut writer = csv::Writer::from_writer(writer);
-    writer.write_record([
-        "read_id",
-        "side",
-        "putative_barcode",
-        "corrected_barcode",
-        "status",
-        "final_corrected_20bp",
-    ])?;
-    for (p, c) in putative.iter().zip(corrected) {
-        let (putative_barcode, corrected_barcode) = if side == "3p" {
-            (p.putative_bc.as_str(), c.bc3_corrected.as_str())
-        } else {
-            (p.putative_bc_5p.as_str(), c.bc5_corrected.as_str())
-        };
-        let status = correction_status(putative_barcode, corrected_barcode);
-        let final_corrected = final_corrected_20bp_for_side(side, corrected_barcode);
-        writer.write_record([
-            p.read_id.as_str(),
-            side,
-            putative_barcode,
-            corrected_barcode,
-            status.as_str(),
-            final_corrected.as_str(),
-        ])?;
+fn optional_csv(
+    dir: Option<&Path>,
+    name: &str,
+    header: [&str; 6],
+) -> Result<Option<csv::Writer<File>>> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let mut writer = csv::Writer::from_path(dir.join(name))?;
+    writer.write_record(header)?;
+    Ok(Some(writer))
+}
+
+fn correct_spooled_reads(
+    config: &PipelineConfig,
+    scratch: &Path,
+    debug_path: Option<&Path>,
+    putative: &mut RowSpool<PutativeRow>,
+    wl3: &BarcodeIndex,
+    wl5: &BarcodeIndex,
+) -> Result<(
+    RowSpool<CorrectedRead>,
+    HashMap<(String, String), usize>,
+    BarcodeValidityStats,
+)> {
+    let mut corrected_csv = optional_csv(
+        debug_path.filter(|_| config.save_intermediate),
+        "BC_corrected.csv",
+        CORRECTED_HEADER,
+    )?;
+    let mut map3 = optional_csv(debug_path, "correction_map_3p.tsv", CORRECTION_MAP_HEADER)?;
+    let mut map5 = optional_csv(debug_path, "correction_map_5p.tsv", CORRECTION_MAP_HEADER)?;
+    if debug_path.is_none() {
+        println!("[timing] barcode_correction.write_maps: skipped");
     }
-    writer.flush()?;
-    Ok(())
+    let mut spool = RowSpool::new(scratch)?;
+    let mut pair_counts = HashMap::default();
+    let mut validity = [0usize; 4];
+    let mut source = putative.reader()?;
+    let mut cache3 = HashMap::default();
+    let mut cache5 = HashMap::default();
+    let batch_size = config.assign_batchsize.clamp(1, 50_000);
+    let mut rows = Vec::with_capacity(batch_size);
+    loop {
+        for row in source.by_ref().take(batch_size) {
+            rows.push(row?);
+        }
+        if rows.is_empty() {
+            break;
+        }
+        fill_correction_cache(&mut cache3, &rows, true, wl3, config.max_ed, config.min_q);
+        fill_correction_cache(&mut cache5, &rows, false, wl5, config.max_ed, config.min_q);
+        let corrected: Vec<_> = rows
+            .par_iter()
+            .map(|row| correct_from_caches(row, &cache3, &cache5, config.min_q))
+            .collect();
+        for (row, corrected) in rows.iter().zip(corrected) {
+            if let Some(writer) = &mut corrected_csv {
+                write_corrected_row(writer, &corrected)?;
+            }
+            if let Some(writer) = &mut map3 {
+                write_correction_map_row(writer, true, row, &corrected)?;
+            }
+            if let Some(writer) = &mut map5 {
+                write_correction_map_row(writer, false, row, &corrected)?;
+            }
+            let has3 = !corrected.bc3_corrected.is_empty();
+            let has5 = !corrected.bc5_corrected.is_empty();
+            validity[usize::from(has3) + 2 * usize::from(has5)] += 1;
+            if has3 && has5 {
+                let key = corrected_pair(&corrected);
+                *pair_counts.entry(key).or_insert(0) += 1;
+            }
+            if (has3 || has5)
+                && !(corrected.putative_umi.trim().is_empty()
+                    && corrected.putative_umi_5p.trim().is_empty())
+            {
+                spool.push(&corrected)?;
+            }
+        }
+        rows.clear();
+    }
+    for (name, writer) in [
+        ("BC_corrected.csv", corrected_csv),
+        ("correction_map_3p.tsv", map3),
+        ("correction_map_5p.tsv", map5),
+    ] {
+        if let (Some(dir), Some(mut writer)) = (debug_path, writer) {
+            writer.flush()?;
+            drop(writer);
+            fs::rename(dir.join(name), config.out_dir.join(name))?;
+        }
+    }
+    let [neither, only3, only5, both] = validity;
+    let stats = summarize_barcode_validity(neither, only3, only5, both);
+    Ok((spool, pair_counts, stats))
 }
 
 fn read_whitelist(path: &Path, revcomp: bool) -> Result<HashSet<String>> {
@@ -826,19 +880,20 @@ fn read_whitelist(path: &Path, revcomp: bool) -> Result<HashSet<String>> {
         .collect())
 }
 
-fn count_high_quality(rows: &[PutativeRow], is_3p: bool, min_q: i32) -> HashMap<String, usize> {
-    let mut counts = HashMap::default();
-    for row in rows {
-        let (bc, q) = if is_3p {
-            (&row.putative_bc, row.putative_bc_min_qs)
+fn count_high_quality(
+    counts: &mut HashMap<String, usize>,
+    row: &PutativeRow,
+    is_3p: bool,
+    min_q: i32,
+) {
+    let (bc, q) = putative_bc_for_side(row, is_3p);
+    if q.is_some_and(|v| v >= min_q) && !bc.trim().is_empty() {
+        if let Some(count) = counts.get_mut(bc) {
+            *count += 1;
         } else {
-            (&row.putative_bc_5p, row.putative_bc_min_qs_5p)
-        };
-        if q.is_some_and(|v| v >= min_q) && !bc.trim().is_empty() {
-            *counts.entry(bc.clone()).or_insert(0) += 1;
+            counts.insert(bc.to_string(), 1);
         }
     }
-    counts
 }
 
 fn putative_bc_for_side(row: &PutativeRow, is_3p: bool) -> (&str, Option<i32>) {
@@ -849,36 +904,38 @@ fn putative_bc_for_side(row: &PutativeRow, is_3p: bool) -> (&str, Option<i32>) {
     }
 }
 
-fn build_correction_cache(
+fn fill_correction_cache(
+    cache: &mut HashMap<String, String>,
     rows: &[PutativeRow],
     is_3p: bool,
     whitelist: &BarcodeIndex,
     max_ed: usize,
     min_q: i32,
-) -> HashMap<String, String> {
-    let unique: HashSet<String> = rows
+) {
+    const CACHE_ENTRIES: usize = 500_000;
+    if cache.len() + rows.len() > CACHE_ENTRIES {
+        cache.clear();
+    }
+    let missing: HashSet<&str> = rows
         .iter()
         .filter_map(|row| {
             let (bc, q) = putative_bc_for_side(row, is_3p);
-            if q.is_some_and(|v| v < min_q) || bc.trim().is_empty() {
-                None
-            } else {
-                Some(bc.to_string())
-            }
+            (!q.is_some_and(|v| v < min_q) && !bc.trim().is_empty() && !cache.contains_key(bc))
+                .then_some(bc)
         })
         .collect();
-
-    unique
+    let resolved: Vec<_> = missing
         .par_iter()
-        .map(|bc| {
+        .map(|&bc| {
             let corrected = if whitelist.contains(bc) {
-                bc.clone()
+                bc.to_string()
             } else {
                 correct_one_side_indexed(bc, whitelist, max_ed)
             };
-            (bc.clone(), corrected)
+            (bc.to_string(), corrected)
         })
-        .collect()
+        .collect();
+    cache.extend(resolved);
 }
 
 fn correct_from_caches(
@@ -979,54 +1036,41 @@ fn write_lines(path: PathBuf, lines: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn filter_corrected_into_clean(
-    rows: Vec<CorrectedRead>,
-    pair_min: Option<usize>,
-    auto_pair_min_floor: usize,
-    auto_pair_min_quantile: f64,
-) -> Vec<CleanRead> {
-    let mut pair_counts: HashMap<(String, String), usize> = HashMap::default();
-    for row in &rows {
-        if row.bc3_corrected.is_empty() || row.bc5_corrected.is_empty() {
-            continue;
+fn corrected_pair(row: &CorrectedRead) -> (String, String) {
+    ordered_pair(
+        &strip_fixed_5p(&row.bc5_corrected),
+        &revcomp_upper(&strip_fixed_3p(&row.bc3_corrected)),
+    )
+}
+
+fn write_clean_reads(
+    path: &Path,
+    candidates: &mut RowSpool<CleanRead>,
+    pair_counts: &[PairCount],
+) -> Result<usize> {
+    let kept_pairs: HashSet<_> = pair_counts
+        .iter()
+        .map(|p| ordered_pair(&p.bc5n, &p.bc3n))
+        .collect();
+    let mut writer = csv::Writer::from_path(path)?;
+    let mut count = 0;
+    for row in candidates.reader()? {
+        let row = row?;
+        if row.bc5n.is_empty()
+            || row.bc3n.is_empty()
+            || kept_pairs.contains(&ordered_pair(&row.bc5n, &row.bc3n))
+        {
+            writer.serialize(&row)?;
+            count += 1;
         }
-        let key = ordered_pair(
-            &strip_fixed_5p(&row.bc5_corrected),
-            &revcomp_upper(&strip_fixed_3p(&row.bc3_corrected)),
-        );
-        *pair_counts.entry(key).or_insert(0) += 1;
     }
-    let (resolved_pair_min, _) = resolve_pair_min(
-        pair_counts.values().copied().collect(),
-        pair_min,
-        auto_pair_min_floor,
-        auto_pair_min_quantile,
-    );
-    rows.into_iter()
-        .filter(|r| {
-            if r.bc3_corrected.is_empty() || r.bc5_corrected.is_empty() {
-                return true;
-            }
-            let key = ordered_pair(
-                &strip_fixed_5p(&r.bc5_corrected),
-                &revcomp_upper(&strip_fixed_3p(&r.bc3_corrected)),
-            );
-            pair_counts.get(&key).copied().unwrap_or(0) >= resolved_pair_min
-        })
-        .filter(|r| !r.bc3_corrected.is_empty() || !r.bc5_corrected.is_empty())
-        .filter(|r| !(r.putative_umi.trim().is_empty() && r.putative_umi_5p.trim().is_empty()))
-        .map(|r| {
-            let bc5 = strip_fixed_5p(&r.bc5_corrected);
-            let bc3 = revcomp_upper(&strip_fixed_3p(&r.bc3_corrected));
-            CleanRead {
-                read_id: r.read_id,
-                putative_umi: r.putative_umi,
-                putative_umi_5p: r.putative_umi_5p,
-                bc5n: bc5,
-                bc3n: bc3,
-            }
-        })
-        .collect()
+    writer.flush()?;
+    Ok(count)
+}
+
+fn read_clean(path: &Path) -> Result<impl Iterator<Item = Result<CleanRead>>> {
+    let reader = csv::Reader::from_path(path)?;
+    Ok(reader.into_deserialize().map(|row| row.map_err(Into::into)))
 }
 
 fn ordered_pair(a: &str, b: &str) -> (String, String) {
@@ -1068,107 +1112,118 @@ fn resolve_pair_min(
     (floor.max(quantile as usize), "auto_quantile".to_string())
 }
 
-fn build_pair_counts(
-    reads: &[CleanRead],
-    pair_min: Option<usize>,
-    floor: usize,
-    q: f64,
-    top1_alpha: f64,
-    top1_alpha_umi: f64,
-    require_pass_both_ends: bool,
-) -> (Vec<PairCount>, PairStats, PairPruneStats) {
-    let mut reads_by_pair: HashMap<(String, String), usize> = HashMap::default();
-    let mut umis_by_pair: HashMap<(String, String), HashSet<String>> = HashMap::default();
-    for r in reads {
-        if r.bc5n.is_empty() || r.bc3n.is_empty() {
-            continue;
-        }
-        let key = ordered_pair(&r.bc5n, &r.bc3n);
-        *reads_by_pair.entry(key.clone()).or_insert(0) += 1;
-        umis_by_pair
-            .entry(key)
-            .or_default()
-            .insert(canonical_edge_umi_key(r));
-    }
-    let all_rows: Vec<_> = reads_by_pair
-        .into_iter()
-        .map(|((a, b), support_reads)| PairCount {
-            bc5n: a.clone(),
-            bc3n: b.clone(),
-            support_reads,
-            support_umis: umis_by_pair.get(&(a, b)).map_or(0, HashSet::len),
-        })
-        .collect();
-    let (min_support, pair_min_mode) = resolve_pair_min(
-        all_rows.iter().map(|x| x.support_reads).collect(),
+fn filter_spooled_reads(
+    config: &PipelineConfig,
+    scratch: &Path,
+    corrected: &mut RowSpool<CorrectedRead>,
+    first_pair_counts: HashMap<(String, String), usize>,
+) -> Result<(
+    RowSpool<CleanRead>,
+    usize,
+    TrimmedBarcodeUniques,
+    Vec<PairCount>,
+    PairStats,
+)> {
+    let pair_min = config.pair_min;
+    let floor = config.auto_pair_min_floor;
+    let q = config.auto_pair_min_quantile;
+    // Resolve both thresholds over the entire sample at their original filter boundaries.
+    let (first_min, _) = resolve_pair_min(
+        first_pair_counts.values().copied().collect(),
         pair_min,
         floor,
         q,
     );
-    let min_kept: Vec<_> = all_rows
+    let mut candidates = RowSpool::new(scratch)?;
+    let mut reads_by_pair = HashMap::default();
+    let mut umi_spill = UmiSpill::new(scratch)?;
+    let mut filtered_rows = 0;
+    let mut bc3 = HashSet::default();
+    let mut bc5 = HashSet::default();
+    for row in corrected.reader()? {
+        let row = row?;
+        if !row.bc3_corrected.is_empty()
+            && !row.bc5_corrected.is_empty()
+            && first_pair_counts
+                .get(&corrected_pair(&row))
+                .copied()
+                .unwrap_or(0)
+                < first_min
+        {
+            continue;
+        }
+        let clean = CleanRead {
+            read_id: row.read_id,
+            putative_umi: row.putative_umi,
+            putative_umi_5p: row.putative_umi_5p,
+            bc5n: strip_fixed_5p(&row.bc5_corrected),
+            bc3n: revcomp_upper(&strip_fixed_3p(&row.bc3_corrected)),
+        };
+        filtered_rows += 1;
+        if !clean.bc3n.is_empty() && !bc3.contains(&clean.bc3n) {
+            bc3.insert(clean.bc3n.clone());
+        }
+        if !clean.bc5n.is_empty() && !bc5.contains(&clean.bc5n) {
+            bc5.insert(clean.bc5n.clone());
+        }
+        let umi_passes = umi_a_ratio(&clean.putative_umi) <= config.drop_umi_a_ratio_gt;
+        if !umi_passes || (clean.bc3n.is_empty() && clean.bc5n.is_empty()) {
+            continue;
+        }
+        if !clean.bc3n.is_empty() && !clean.bc5n.is_empty() {
+            let key = ordered_pair(&clean.bc5n, &clean.bc3n);
+            *reads_by_pair.entry(key.clone()).or_insert(0) += 1;
+            umi_spill.insert(&key, canonical_edge_umi_key(&clean))?;
+        }
+        candidates.push(&clean)?;
+    }
+    drop(first_pair_counts);
+    let trimmed = TrimmedBarcodeUniques {
+        unique_bc3_20bp_rc: bc3.len(),
+        unique_bc5_20bp: bc5.len(),
+        unique_union_bc3_bc5: bc3.union(&bc5).count(),
+    };
+    let (min_support, pair_min_mode) = resolve_pair_min(
+        reads_by_pair.values().copied().collect(),
+        pair_min,
+        floor,
+        q,
+    );
+    let umi_counts = umi_spill.finish()?;
+    let min_kept: Vec<_> = reads_by_pair
         .into_iter()
-        .filter(|row| row.support_reads >= min_support)
+        .filter(|(_, support_reads)| *support_reads >= min_support)
+        .map(|(key, support_reads)| {
+            let support_umis = umi_counts.get(&key).copied().unwrap_or(0);
+            let (bc5n, bc3n) = key;
+            PairCount {
+                bc5n,
+                bc3n,
+                support_reads,
+                support_umis,
+            }
+        })
         .collect();
+    let top1_alpha = config.top1_alpha;
+    let top1_alpha_umi = config.top1_alpha_umi;
     let top1_reads_map = top1_map_from_metric(&min_kept, true);
     let top1_umis_map = top1_map_from_metric(&min_kept, false);
-    let (mut rows, prune_stats) = prune_edges_structure_aware(
+    let (mut rows, _) = prune_edges_structure_aware(
         &min_kept,
         &top1_reads_map,
         &top1_umis_map,
         top1_alpha,
         top1_alpha_umi,
-        require_pass_both_ends,
+        config.require_pass_both_ends,
     );
     rows.sort_by(|a, b| b.support_reads.cmp(&a.support_reads));
-    (
-        rows,
-        PairStats {
-            pair_min: min_support,
-            pair_min_mode,
-            top1_alpha,
-            top1_alpha_umi,
-        },
-        prune_stats,
-    )
-}
-
-fn filter_pairs_three_stage(
-    reads: Vec<CleanRead>,
-    pair_min: Option<usize>,
-    floor: usize,
-    q: f64,
-    top1_alpha: f64,
-    top1_alpha_umi: f64,
-    require_pass_both_ends: bool,
-    drop_umi_a_ratio_gt: f64,
-) -> (Vec<CleanRead>, Vec<PairCount>, PairStats, PairPruneStats) {
-    let cleaned = reads
-        .into_iter()
-        .filter(|r| !r.bc5n.is_empty() || !r.bc3n.is_empty())
-        .filter(|r| umi_a_ratio(&r.putative_umi) <= drop_umi_a_ratio_gt)
-        .collect::<Vec<_>>();
-    let (pair_counts, pair_stats, prune_stats) = build_pair_counts(
-        &cleaned,
-        pair_min,
-        floor,
-        q,
+    let stats = PairStats {
+        pair_min: min_support,
+        pair_min_mode,
         top1_alpha,
         top1_alpha_umi,
-        require_pass_both_ends,
-    );
-    let kept_pairs: HashSet<(String, String)> = pair_counts
-        .iter()
-        .map(|p| ordered_pair(&p.bc5n, &p.bc3n))
-        .collect();
-    let final_reads = cleaned
-        .into_iter()
-        .filter(|r| {
-            r.bc5n.is_empty()
-                || r.bc3n.is_empty()
-                || kept_pairs.contains(&ordered_pair(&r.bc5n, &r.bc3n))
-        })
-        .collect::<Vec<_>>();
-    (final_reads, pair_counts, pair_stats, prune_stats)
+    };
+    Ok((candidates, filtered_rows, trimmed, rows, stats))
 }
 
 fn assign_cells(
@@ -1685,7 +1740,7 @@ fn resolve_read_cell<'a>(
 
 fn write_assignments(
     path: PathBuf,
-    reads: &[CleanRead],
+    clean_path: &Path,
     barcode_to_cell: &HashMap<String, String>,
     dom: &HashMap<String, Top1Dominance>,
     dominance_min: f64,
@@ -1696,7 +1751,7 @@ fn write_assignments(
     let file = File::create(&path).with_context(|| format!("write {}", path.display()))?;
     write_assignments_to_writer(
         file,
-        reads,
+        || read_clean(clean_path),
         barcode_to_cell,
         dom,
         dominance_min,
@@ -1706,9 +1761,9 @@ fn write_assignments(
     )
 }
 
-fn write_assignments_to_writer<W: Write>(
+fn write_assignments_to_writer<W: Write, I: Iterator<Item = Result<CleanRead>>>(
     writer: W,
-    reads: &[CleanRead],
+    mut read_rows: impl FnMut() -> Result<I>,
     barcode_to_cell: &HashMap<String, String>,
     dom: &HashMap<String, Top1Dominance>,
     dominance_min: f64,
@@ -1717,9 +1772,10 @@ fn write_assignments_to_writer<W: Write>(
     collect_assigned_ids: bool,
 ) -> Result<AssignmentWriteSummary> {
     let mut all_counts: HashMap<&str, usize> = HashMap::default();
-    for r in reads {
+    for row in read_rows()? {
+        let r = row?;
         if let Some(cell) = resolve_read_cell(
-            r,
+            &r,
             barcode_to_cell,
             dom,
             dominance_min,
@@ -1749,9 +1805,10 @@ fn write_assignments_to_writer<W: Write>(
     ])?;
     let mut assigned_ids = collect_assigned_ids.then(HashSet::default);
     let mut n_assigned_reads = 0usize;
-    for r in reads {
+    for row in read_rows()? {
+        let r = row?;
         let Some(cell) = resolve_read_cell(
-            r,
+            &r,
             barcode_to_cell,
             dom,
             dominance_min,
@@ -1771,7 +1828,7 @@ fn write_assignments_to_writer<W: Write>(
             cell,
         ])?;
         if let Some(ids) = &mut assigned_ids {
-            ids.insert(r.read_id.clone());
+            ids.insert(r.read_id);
         }
         n_assigned_reads += 1;
     }
@@ -1849,21 +1906,13 @@ fn write_assign_stats(path: PathBuf, stats: &AssignStats) -> Result<()> {
     Ok(())
 }
 
-fn summarize_barcode_validity(rows: &[CorrectedRead]) -> BarcodeValidityStats {
-    let total = rows.len();
-    let both = rows
-        .iter()
-        .filter(|r| !r.bc3_corrected.is_empty() && !r.bc5_corrected.is_empty())
-        .count();
-    let only3 = rows
-        .iter()
-        .filter(|r| !r.bc3_corrected.is_empty() && r.bc5_corrected.is_empty())
-        .count();
-    let only5 = rows
-        .iter()
-        .filter(|r| r.bc3_corrected.is_empty() && !r.bc5_corrected.is_empty())
-        .count();
-    let neither = total - both - only3 - only5;
+fn summarize_barcode_validity(
+    neither: usize,
+    only3: usize,
+    only5: usize,
+    both: usize,
+) -> BarcodeValidityStats {
+    let total = neither + only3 + only5 + both;
     let ratio = |n: usize| {
         if total == 0 {
             0.0
@@ -1891,24 +1940,6 @@ fn write_barcode_validity(path: PathBuf, stats: &BarcodeValidityStats) -> Result
     writer.serialize(stats)?;
     writer.flush()?;
     Ok(())
-}
-
-fn summarize_trimmed_barcode_uniques(reads: &[CleanRead]) -> TrimmedBarcodeUniques {
-    let bc3: HashSet<&str> = reads
-        .iter()
-        .filter_map(|r| (!r.bc3n.is_empty()).then_some(r.bc3n.as_str()))
-        .collect();
-    let bc5: HashSet<&str> = reads
-        .iter()
-        .filter_map(|r| (!r.bc5n.is_empty()).then_some(r.bc5n.as_str()))
-        .collect();
-    let mut union: HashSet<&str> = bc3.clone();
-    union.extend(bc5.iter().copied());
-    TrimmedBarcodeUniques {
-        unique_bc3_20bp_rc: bc3.len(),
-        unique_bc5_20bp: bc5.len(),
-        unique_union_bc3_bc5: union.len(),
-    }
 }
 
 #[cfg(test)]
@@ -1958,7 +1989,9 @@ mod tests {
             },
         ];
         let whitelist = BarcodeIndex::new(["AAAA".to_string()]);
-        let cache = build_correction_cache(&rows, true, &whitelist, 1, 2);
+        let mut cache = HashMap::default();
+        fill_correction_cache(&mut cache, &rows[..1], true, &whitelist, 1, 2);
+        fill_correction_cache(&mut cache, &rows[1..], true, &whitelist, 1, 2);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache["AAAA"], "AAAA");
     }
@@ -1994,8 +2027,14 @@ mod tests {
             },
         ];
         let mut output = Vec::new();
-
-        write_correction_map_to_writer(&mut output, "3p", &putative, &corrected).unwrap();
+        {
+            let mut writer = csv::Writer::from_writer(&mut output);
+            writer.write_record(CORRECTION_MAP_HEADER).unwrap();
+            for (row, corrected) in putative.iter().zip(&corrected) {
+                write_correction_map_row(&mut writer, true, row, corrected).unwrap();
+            }
+            writer.flush().unwrap();
+        }
 
         let text = String::from_utf8(output).unwrap();
         assert_eq!(
@@ -2007,59 +2046,89 @@ read2,3p,FAILED,,failed,\n"
     }
 
     #[test]
-    fn corrected_rows_are_consumed_into_clean_rows_without_reordering() {
-        let rows = vec![
-            CorrectedRead {
-                read_id: "paired-kept".into(),
-                putative_umi: "CGT".into(),
+    fn pair_thresholds_are_sample_wide_at_the_original_filter_boundaries() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path();
+        let config = PipelineConfig {
+            fastq_fns: Vec::new(),
+            full_bc_whitelist_3p: PathBuf::new(),
+            full_bc_whitelist_5p: PathBuf::new(),
+            revcomp_whitelist: false,
+            out_dir: path.into(),
+            batch_size: 1,
+            assign_batchsize: 1,
+            min_q: 15,
+            exp_cells: 100,
+            max_ed: 1,
+            pair_min: Some(2),
+            auto_pair_min_floor: 1,
+            auto_pair_min_quantile: 0.1,
+            dominance_min: 0.8,
+            drop_umi_a_ratio_gt: 0.5,
+            top1_alpha: 0.1,
+            top1_alpha_umi: 0.3,
+            require_pass_both_ends: false,
+            include_other_components: false,
+            max_other_component_barcodes: 8,
+            absorb_unassigned_paired: false,
+            min_reads_per_cell: 1,
+            bc_fixed_3p: String::new(),
+            umi_fixed_3p: String::new(),
+            bc_fixed_5p: String::new(),
+            umi_fixed_5p: String::new(),
+            skip_matched_fastq: true,
+            skip_unmatched_fastq: true,
+            skip_cell_fastq: true,
+            alignment_fastq: None,
+            save_intermediate: false,
+            save_correction_maps: false,
+        };
+        let mut corrected = RowSpool::new(path).unwrap();
+        let mut first_pair_counts = HashMap::default();
+        let shared3 = "TTTTTTTTTTGCTACCAAAAAAAAAA";
+        let strong5 = "CCCCCCCCCCCCTTCCGGGGGGGGGG";
+        let umi_filtered5 = "GGGGGGGGGGCCTTCCAAAAAAAAAA";
+        let weak5 = "TTTTTTTTTTCCTTCCCCCCCCCCCC";
+        for (id, bc5, umi) in [
+            ("paired-first", strong5, "CGT"),
+            ("first-threshold", weak5, "CGT"),
+            ("single", "", "CGT"),
+            ("umi-filtered", umi_filtered5, "AAA"),
+            ("second-threshold", umi_filtered5, "CGT"),
+            ("paired-last", strong5, "CGT"),
+        ] {
+            let row = CorrectedRead {
+                read_id: id.into(),
+                putative_umi: umi.into(),
                 putative_umi_5p: "TGC".into(),
-                bc3_corrected: "AAAAAAAAAAGCTACCCCCCCCCCCC".into(),
-                bc5_corrected: "TTTTTTTTTTCCTTCCGGGGGGGGGG".into(),
-            },
-            CorrectedRead {
-                read_id: "single-kept".into(),
-                putative_umi: "GTC".into(),
-                putative_umi_5p: String::new(),
-                bc3_corrected: "CCCCCCCCCCGCTACCGGGGGGGGGG".into(),
-                bc5_corrected: String::new(),
-            },
-            CorrectedRead {
-                read_id: "missing-umi".into(),
-                putative_umi: String::new(),
-                putative_umi_5p: String::new(),
-                bc3_corrected: "GGGGGGGGGGGCTACCTTTTTTTTTT".into(),
-                bc5_corrected: String::new(),
-            },
-        ];
+                bc3_corrected: shared3.into(),
+                bc5_corrected: bc5.into(),
+            };
+            if !bc5.is_empty() {
+                *first_pair_counts.entry(corrected_pair(&row)).or_insert(0) += 1;
+            }
+            corrected.push(&row).unwrap();
+        }
+        let (mut candidates, filtered, trimmed, pairs, stats) =
+            filter_spooled_reads(&config, path, &mut corrected, first_pair_counts).unwrap();
+        let clean_path = path.join("clean.csv");
+        let count = write_clean_reads(&clean_path, &mut candidates, &pairs).unwrap();
+        let clean = read_clean(&clean_path)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
 
-        let clean = filter_corrected_into_clean(rows, Some(1), 1, 0.1);
-
-        let ids = clean
-            .iter()
-            .map(|row| row.read_id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec!["paired-kept", "single-kept"]);
-        assert_eq!(clean[0].bc5n, "TTTTTTTTTTGGGGGGGGGG");
-        assert_eq!(clean[0].bc3n, "GGGGGGGGGGTTTTTTTTTT");
-    }
-
-    #[test]
-    fn pair_filter_preserves_input_order_for_interleaved_single_and_paired_reads() {
-        let reads = vec![
-            clean_read("paired-1", "PAIR", "PAIR"),
-            clean_read("single-1", "SINGLE_A", ""),
-            clean_read("paired-2", "PAIR", "PAIR"),
-            clean_read("single-2", "SINGLE_B", ""),
-        ];
-
-        let (filtered, _, _, _) =
-            filter_pairs_three_stage(reads, Some(1), 1, 0.1, 0.1, 0.3, false, 0.5);
-
-        let ids = filtered
-            .iter()
-            .map(|read| read.read_id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec!["paired-1", "single-1", "paired-2", "single-2"]);
+        assert_eq!(filtered, 5);
+        assert_eq!(trimmed.unique_bc5_20bp, 2);
+        assert_eq!(stats.pair_min, 2);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].support_reads, 2);
+        assert_eq!(pairs[0].support_umis, 1);
+        assert_eq!(count, 3);
+        let ids: Vec<_> = clean.iter().map(|r| r.read_id.as_str()).collect();
+        assert_eq!(ids, ["paired-first", "single", "paired-last"]);
+        assert_eq!(clean[0].bc5n, "CCCCCCCCCCGGGGGGGGGG");
+        assert_eq!(clean[0].bc3n, "TTTTTTTTTTAAAAAAAAAA");
     }
 
     #[test]
@@ -2077,7 +2146,7 @@ read2,3p,FAILED,,failed,\n"
 
         let summary = write_assignments_to_writer(
             &mut output,
-            &reads,
+            || Ok(reads.iter().cloned().map(Ok)),
             &barcode_to_cell,
             &HashMap::default(),
             0.8,
@@ -2174,17 +2243,27 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
         for r in &records {
             expected.observe(r.seq.as_bytes(), r.qual.as_bytes());
         }
-        let (rows, actual) =
-            extract_putative_rows(&[input], 1000, "GCTACC", "AGATC", "CCTTCC", "CAGCA", None)
-                .unwrap();
-        let mut legacy_growth = Vec::<usize>::new();
-        for batch in records.chunks(1000) {
-            legacy_growth.extend(0..batch.len());
-        }
-        assert_eq!(rows.capacity(), legacy_growth.capacity());
+        let mut ids = Vec::new();
+        let mut chunk_sizes = Vec::new();
+        let actual = extract_putative_rows(
+            &[input],
+            1000,
+            "GCTACC",
+            "AGATC",
+            "CCTTCC",
+            "CAGCA",
+            None,
+            |rows| {
+                chunk_sizes.push(rows.len());
+                ids.extend(rows.into_iter().map(|r| r.read_id));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(chunk_sizes, [512, 488, 300]);
         assert_eq!(
-            rows.iter().map(|r| &r.read_id).collect::<Vec<_>>(),
-            records.iter().map(|r| &r.id).collect::<Vec<_>>()
+            ids,
+            records.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
         );
         assert_eq!(
             serde_json::to_value(actual.into_payload(300)).unwrap(),
@@ -2214,7 +2293,7 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
             &[input],
             10,
             &output,
-            &clean,
+            (clean.iter().cloned().map(Ok), clean.len()),
             "GCTACC",
             "AGATC",
             "CCTTCC",
@@ -2251,7 +2330,10 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
             &[input],
             10,
             &output,
-            &[clean_read("read1", "VALID5", "VALID3")],
+            (
+                std::iter::once(Ok(clean_read("read1", "VALID5", "VALID3"))),
+                1,
+            ),
             "GCTACC",
             "AGATC",
             "CCTTCC",
@@ -2287,7 +2369,7 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
             &[input],
             10,
             &output,
-            &clean,
+            (clean.iter().cloned().map(Ok), clean.len()),
             "GCTACC",
             "AGATC",
             "CCTTCC",
@@ -2334,7 +2416,8 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
         crate::fastq::write_fastq(File::create(&input2).unwrap(), &records[6..]).unwrap();
         let paths = [input1, input2];
         let mut cache = TrimCache::new(Some(&root.path().join("scratch"))).unwrap();
-        let (rows, _) = extract_putative_rows(
+        let mut rows = 0;
+        extract_putative_rows(
             &paths,
             5,
             "GCTACC",
@@ -2342,9 +2425,13 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
             "CCTTCC",
             "CAGCA",
             Some(&mut cache),
+            |chunk| {
+                rows += chunk.len();
+                Ok(())
+            },
         )
         .unwrap();
-        assert_eq!(rows.len(), records.len());
+        assert_eq!(rows, records.len());
         let clean = vec![
             clean_read("r1", "V5", "V3"),
             clean_read("r2", "V5", ""),
@@ -2356,14 +2443,22 @@ r2,UMI3,UMI5,BC_A,,cell_000001\n"
         let reference = root.path().join("reference.fastq");
         let actual = root.path().join("cached.fastq");
         write_alignment_fastq(
-            &paths, 4, &reference, &clean, "GCTACC", "AGATC", "CCTTCC", "CAGCA", None,
+            &paths,
+            4,
+            &reference,
+            (clean.iter().cloned().map(Ok), clean.len()),
+            "GCTACC",
+            "AGATC",
+            "CCTTCC",
+            "CAGCA",
+            None,
         )
         .unwrap();
         write_alignment_fastq(
             &paths,
             4,
             &actual,
-            &clean,
+            (clean.iter().cloned().map(Ok), clean.len()),
             "GCTACC",
             "AGATC",
             "CCTTCC",

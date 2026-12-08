@@ -131,9 +131,11 @@ subset and changed some splice chains and read assignments after independent
 assembly. Flora records the selected retry mode in the parameters TSV.
 
 Large temporary files use `<out-dir>/.flora-scratch` by default. Use
-`--ont-temp-dir /path/to/scratch` to select a separate filesystem. The ONT
-feature log records scratch capacity before processing and reports the remaining
-space on a sort or storage failure.
+`--ont-temp-dir /path/to/scratch` to select a separate filesystem. Barcode/UMI
+cell assignment uses this directory for temporary read tables and exact UMI
+counting, so larger inputs need more scratch space. The ONT feature log records
+scratch capacity before processing and reports the remaining space on a sort or
+storage failure.
 
 ## Build the Linux x86_64 release
 

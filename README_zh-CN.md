@@ -119,8 +119,9 @@ Bonefish 需要重新读取 cDNA，请加 `--save-intermediate` 或 `--full-outp
 逐 read 指派。Flora 会在参数 TSV 中记录是否启用。
 
 流程的大型临时文件默认放在 `<out-dir>/.flora-scratch`。可用
-`--ont-temp-dir /path/to/scratch` 选择单独的工作盘。ONT 指派日志记录启动时
-的临时盘余量，排序或读写失败时也会记录临时盘和结果盘的剩余空间。
+`--ont-temp-dir /path/to/scratch` 选择单独的工作盘。Barcode/UMI 细胞分配会在
+此处暂存 read 表并对 UMI 精确去重，输入较大时需要预留更多磁盘空间。ONT 指派日志
+记录启动时的临时盘余量，排序或读写失败时也会记录临时盘和结果盘的剩余空间。
 
 ## 构建 Linux x86_64 发行包
 
