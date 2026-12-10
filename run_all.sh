@@ -54,6 +54,7 @@ Usage:
     [--gene-assign-chunk-size 200000] \
     [--gene-tagging-backend rust|legacy|validate] \
     [--feature-backend ont|legacy] \
+    [--ont-inline-cb-ur] \
     [--ont-jobs 1] \
     [--ont-temp-dir /path/to/local_scratch] \
     [--stringtie-bin /path/to/stringtie] \
@@ -119,6 +120,9 @@ Notes:
       Use --ont-temp-dir to select another writable filesystem with free space.
       ONT 3.3.0 was withdrawn upstream. This comparison backend pins historical
       source d46f92121c79c28a02105cf2444029e91dc4b609 and StringTie 2.2.2.
+  18. --ont-inline-cb-ur is experimental. It adds CB/UR during ONT feature
+      assignment and skips the separate CB/UR BAM. Requires the light-output ONT
+      full workflow without --save-intermediate.
 EOF
 }
 
@@ -245,6 +249,9 @@ write_parameters_tsv() {
     printf "gene_tagging_backend\t%s\n" "${GENE_TAGGING_BACKEND}"
     printf "feature_backend\t%s\n" "${FEATURE_BACKEND}"
     if [[ "${FEATURE_BACKEND}" == "ont" ]]; then
+      if [[ "${ONT_INLINE_CB_UR}" -eq 1 ]]; then
+        printf "ont_inline_cb_ur\t1\n"
+      fi
       printf "feature_reference\twf-single-cell v3.3.0\n"
       printf "feature_reference_commit\td46f92121c79c28a02105cf2444029e91dc4b609\n"
       printf "feature_reference_withdrawn\ttrue\n"
@@ -490,6 +497,7 @@ GENE_ASSIGN_MAPQ=30
 GENE_ASSIGN_CHUNK_SIZE=200000
 GENE_TAGGING_BACKEND="rust"
 FEATURE_BACKEND="ont"
+ONT_INLINE_CB_UR=0
 ONT_JOBS=1
 ONT_TEMP_DIR=""
 STRINGTIE_OPTS="-c 2"
@@ -568,6 +576,7 @@ while [[ $# -gt 0 ]]; do
     --gene-assign-chunk-size) GENE_ASSIGN_CHUNK_SIZE="$2"; shift 2 ;;
     --gene-tagging-backend) GENE_TAGGING_BACKEND="$2"; shift 2 ;;
     --feature-backend) FEATURE_BACKEND="$2"; shift 2 ;;
+    --ont-inline-cb-ur) ONT_INLINE_CB_UR=1; shift ;;
     --ont-jobs) ONT_JOBS="$2"; shift 2 ;;
     --ont-temp-dir) ONT_TEMP_DIR="$2"; shift 2 ;;
     --stringtie-bin) STRINGTIE_BIN="${2:?--stringtie-bin requires an executable}"; shift 2 ;;
@@ -611,6 +620,11 @@ if [[ ! "${ONT_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ "${FEATURE_BACKEND}" != "ont" && "${FEATURE_BACKEND}" != "legacy" ]]; then
   echo "[ERROR] --feature-backend must be ont or legacy." >&2
+  exit 1
+fi
+if [[ "${ONT_INLINE_CB_UR}" -eq 1 && ( "${FEATURE_BACKEND}" != "ont" ||
+      "${LIGHT_OUTPUT}" -eq 0 || "${SAVE_INTERMEDIATE}" -eq 1 || "${UPSTREAM_ONLY}" -eq 1 ) ]]; then
+  echo "[ERROR] --ont-inline-cb-ur requires a light-output ONT full workflow. Omit --save-intermediate, --full-output, and --upstream-only." >&2
   exit 1
 fi
 if [[ "${FEATURE_BACKEND}" == "ont" && "${CELL_GENE_MAX_READS_EXPLICIT}" -eq 0 ]]; then
@@ -1041,7 +1055,9 @@ if [[ -n "${ASSIGNMENT_SCRATCH}" ]]; then
   cleanup_assignment_scratch
 fi
 
-if [[ "${FEATURE_BACKEND}" == "ont" || "${GENE_TAGGING_BACKEND}" != "rust" ]]; then
+if [[ "${ONT_INLINE_CB_UR}" -eq 1 ]]; then
+  log "ONT inline CB/UR selected; adding read tags during feature assignment" | tee -a "${TAG_LOG}"
+elif [[ "${FEATURE_BACKEND}" == "ont" || "${GENE_TAGGING_BACKEND}" != "rust" ]]; then
   run_stage add_cb_ur_tags "${DOWNSTREAM_DIR}/add_cb_ur_tags.py" \
     --bam "${SAMPLE_ID}.aligned.sorted.bam" \
     --tags "${SAMPLE_ID}.read_tags.tsv" \
@@ -1070,7 +1086,11 @@ log "Step 4/6: ${FEATURE_BACKEND} feature assignment, directional UMI clustering
 pushd "${MATRIX_DIR}" >/dev/null
 
 if [[ "${FEATURE_BACKEND}" == "ont" ]]; then
-  ONT_ARGS=()
+  if [[ "${ONT_INLINE_CB_UR}" -eq 1 ]]; then
+    ONT_ARGS=(--read-tags "${ALIGN_DIR}/${SAMPLE_ID}.read_tags.tsv")
+  else
+    ONT_ARGS=(--tagged-bam "${ALIGN_DIR}/${SAMPLE_ID}.filtered.cb_ur.sorted.bam")
+  fi
   if [[ -n "${STRINGTIE_BIN}" ]]; then
     ONT_ARGS+=(--stringtie-bin "${STRINGTIE_BIN}")
   fi
@@ -1082,7 +1102,6 @@ if [[ "${FEATURE_BACKEND}" == "ont" ]]; then
   fi
   python3 "$(python_asset "${DOWNSTREAM_DIR}/ont_features.py")" \
     --bam "${ALIGN_DIR}/${SAMPLE_ID}.aligned.sorted.bam" \
-    --tagged-bam "${ALIGN_DIR}/${SAMPLE_ID}.filtered.cb_ur.sorted.bam" \
     --genome "${GENE_FASTA}" --gtf "${ISOFORM_GTF}" \
     --output-dir "${OUT_DIR}/transcriptome" --sample "${SAMPLE_ID}" \
     --output-bam "${SAMPLE_ID}.filtered.cb_ur.gn.sorted.bam" \
