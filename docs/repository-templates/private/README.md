@@ -256,7 +256,7 @@ Create an isolated build directory and copy the inputs:
 
 ```bash
 mkdir -p singularity_build
-cp dist/Flora-0.1.4-linux-x86_64.tar.gz singularity_build/
+cp dist/Flora-0.1.5-linux-x86_64.tar.gz singularity_build/
 cp packaging/singularity/Flora.def singularity_build/
 cd singularity_build
 ```
@@ -291,7 +291,7 @@ The four build inputs must be in the same directory:
 
 ```text
 Flora.def
-Flora-0.1.4-linux-x86_64.tar.gz
+Flora-0.1.5-linux-x86_64.tar.gz
 Miniforge3-Linux-x86_64.sh
 flora-base-ubuntu22.04.sif
 ```
@@ -301,19 +301,19 @@ Build and validate the SIF:
 ```bash
 env -u LD_LIBRARY_PATH \
 singularity build --fakeroot \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   Flora.def
 
 singularity run --cleanenv \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   --version
 
 singularity run --cleanenv \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   --help
 
-sha256sum Flora-0.1.4-linux-x86_64.sif \
-  > Flora-0.1.4-linux-x86_64.sif.sha256
+sha256sum Flora-0.1.5-linux-x86_64.sif \
+  > Flora-0.1.5-linux-x86_64.sif.sha256
 ```
 
 `Flora.def` installs Bonefish 0.5.0 and the same-start StringTie 2.2.2 in
@@ -324,7 +324,7 @@ dependencies. The final image size depends on the resolved packages.
 ## Validate the release archive
 
 ```bash
-ARCHIVE="dist/Flora-0.1.4-linux-x86_64.tar.gz"
+ARCHIVE="dist/Flora-0.1.5-linux-x86_64.tar.gz"
 
 tar -tzf "$ARCHIVE" | head -50
 tar -tzf "$ARCHIVE" | \
@@ -339,7 +339,7 @@ Extract and test independently:
 ```bash
 release_check_dir="$(mktemp -d)"
 tar -xzf "$ARCHIVE" -C "$release_check_dir"
-cd "$release_check_dir/Flora-0.1.4-linux-x86_64"
+cd "$release_check_dir/Flora-0.1.5-linux-x86_64"
 
 file flora
 ldd flora
@@ -352,7 +352,7 @@ ldd flora
 cat BUILD_INFO.txt
 ```
 
-For this release, `./flora --version` should print `flora 0.1.4`. Check the
+For this release, `./flora --version` should print `flora 0.1.5`. Check the
 executable you will use for analysis, especially if you have older copies.
 
 `file flora` should report an ELF x86-64 executable and `stripped`. Do not
@@ -372,15 +372,15 @@ On Linux:
 
 ```bash
 cd /path/to/Flora
-sha256sum dist/Flora-0.1.4-linux-x86_64.tar.gz \
-  > dist/Flora-0.1.4-linux-x86_64.tar.gz.sha256
+sha256sum dist/Flora-0.1.5-linux-x86_64.tar.gz \
+  > dist/Flora-0.1.5-linux-x86_64.tar.gz.sha256
 ```
 
 Verify it:
 
 ```bash
 cd dist
-sha256sum -c Flora-0.1.4-linux-x86_64.tar.gz.sha256
+sha256sum -c Flora-0.1.5-linux-x86_64.tar.gz.sha256
 ```
 
 ## Publish to the public GitHub repository
@@ -397,11 +397,11 @@ Commit and push only the public documentation. Upload the `.tar.gz` and `.sha256
 With GitHub CLI:
 
 ```bash
-gh release create v0.1.4 \
-  dist/Flora-0.1.4-linux-x86_64.tar.gz \
-  dist/Flora-0.1.4-linux-x86_64.tar.gz.sha256 \
+gh release create v0.1.5 \
+  dist/Flora-0.1.5-linux-x86_64.tar.gz \
+  dist/Flora-0.1.5-linux-x86_64.tar.gz.sha256 \
   --repo brilliantlee2/Flora \
-  --title "Flora v0.1.4" \
+  --title "Flora v0.1.5" \
   --generate-notes
 ```
 

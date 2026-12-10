@@ -15,7 +15,7 @@ change Flora's analysis logic.
 - Docker only if preparing the base image from a Docker image. An existing base
   SIF can be copied instead.
 
-The examples match the current definition file, version 0.1.4. For another
+The examples match the current definition file, version 0.1.5. For another
 release, update the definition's label and archive name, and the commands below.
 The base used here is Ubuntu 22.04 (glibc 2.35). Check that the Flora binary's
 `required_glibc` in `BUILD_INFO.txt` does not exceed the container's glibc.
@@ -27,7 +27,7 @@ From the private repository root, after building the release archive:
 
 ```bash
 mkdir -p singularity_build
-cp dist/Flora-0.1.4-linux-x86_64.tar.gz singularity_build/
+cp dist/Flora-0.1.5-linux-x86_64.tar.gz singularity_build/
 cp packaging/singularity/Flora.def singularity_build/
 cd singularity_build
 ```
@@ -70,7 +70,7 @@ These four files must be in the build directory:
 
 ```text
 Flora.def
-Flora-0.1.4-linux-x86_64.tar.gz
+Flora-0.1.5-linux-x86_64.tar.gz
 Miniforge3-Linux-x86_64.sh
 flora-base-ubuntu22.04.sif
 ```
@@ -83,16 +83,16 @@ in `/opt/flora/tools` using the release's `flora setup-tools` command.
 ```bash
 env -u LD_LIBRARY_PATH \
 singularity build --fakeroot \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   Flora.def
 
-singularity run --cleanenv Flora-0.1.4-linux-x86_64.sif --version  # Expected: flora 0.1.4
-singularity run --cleanenv Flora-0.1.4-linux-x86_64.sif --help
-singularity test --cleanenv Flora-0.1.4-linux-x86_64.sif
+singularity run --cleanenv Flora-0.1.5-linux-x86_64.sif --version  # Expected: flora 0.1.5
+singularity run --cleanenv Flora-0.1.5-linux-x86_64.sif --help
+singularity test --cleanenv Flora-0.1.5-linux-x86_64.sif
 
-sha256sum Flora-0.1.4-linux-x86_64.sif \
-  > Flora-0.1.4-linux-x86_64.sif.sha256
-sha256sum -c Flora-0.1.4-linux-x86_64.sif.sha256
+sha256sum Flora-0.1.5-linux-x86_64.sif \
+  > Flora-0.1.5-linux-x86_64.sif.sha256
+sha256sum -c Flora-0.1.5-linux-x86_64.sif.sha256
 ```
 
 Check that each command succeeds before continuing. The definition's `%test`
@@ -116,7 +116,7 @@ For example:
 ```bash
 singularity run --cleanenv \
   --bind /data:/data \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   --fastq-dir /data/sample_fastq_dir \
   --barcode-list-10bp /data/BC_1536.txt \
   --ref-dir /data/GRCh38_flora \

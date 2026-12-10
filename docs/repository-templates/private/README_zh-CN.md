@@ -247,7 +247,7 @@ Python/生信依赖封装到 Singularity SIF 中。已经验证的基础系统�
 
 ```bash
 mkdir -p singularity_build
-cp dist/Flora-0.1.4-linux-x86_64.tar.gz singularity_build/
+cp dist/Flora-0.1.5-linux-x86_64.tar.gz singularity_build/
 cp packaging/singularity/Flora.def singularity_build/
 cd singularity_build
 ```
@@ -281,7 +281,7 @@ curl -L --fail --retry 5 --retry-delay 5 \
 
 ```text
 Flora.def
-Flora-0.1.4-linux-x86_64.tar.gz
+Flora-0.1.5-linux-x86_64.tar.gz
 Miniforge3-Linux-x86_64.sh
 flora-base-ubuntu22.04.sif
 ```
@@ -291,19 +291,19 @@ flora-base-ubuntu22.04.sif
 ```bash
 env -u LD_LIBRARY_PATH \
 singularity build --fakeroot \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   Flora.def
 
 singularity run --cleanenv \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   --version
 
 singularity run --cleanenv \
-  Flora-0.1.4-linux-x86_64.sif \
+  Flora-0.1.5-linux-x86_64.sif \
   --help
 
-sha256sum Flora-0.1.4-linux-x86_64.sif \
-  > Flora-0.1.4-linux-x86_64.sif.sha256
+sha256sum Flora-0.1.5-linux-x86_64.sif \
+  > Flora-0.1.5-linux-x86_64.sif.sha256
 ```
 
 `Flora.def` 在构建时将 Bonefish 0.5.0 和 StringTie 2.2.2 same-start 版安装到
@@ -313,7 +313,7 @@ sha256sum Flora-0.1.4-linux-x86_64.sif \
 ## 检查发行包
 
 ```bash
-ARCHIVE="dist/Flora-0.1.4-linux-x86_64.tar.gz"
+ARCHIVE="dist/Flora-0.1.5-linux-x86_64.tar.gz"
 
 tar -tzf "$ARCHIVE" | head -50
 tar -tzf "$ARCHIVE" | \
@@ -328,7 +328,7 @@ tar -tzf "$ARCHIVE" | \
 ```bash
 release_check_dir="$(mktemp -d)"
 tar -xzf "$ARCHIVE" -C "$release_check_dir"
-cd "$release_check_dir/Flora-0.1.4-linux-x86_64"
+cd "$release_check_dir/Flora-0.1.5-linux-x86_64"
 
 file flora
 ldd flora
@@ -341,7 +341,7 @@ ldd flora
 cat BUILD_INFO.txt
 ```
 
-此发行包的 `./flora --version` 应输出 `flora 0.1.4`。如果保留了旧版本，
+此发行包的 `./flora --version` 应输出 `flora 0.1.5`。如果保留了旧版本，
 请用本次分析实际调用的可执行文件检查版本。
 
 `file flora` 应显示 ELF x86-64 可执行文件且包含 `stripped`。如果显示
@@ -361,15 +361,15 @@ Linux：
 
 ```bash
 cd /path/to/Flora
-sha256sum dist/Flora-0.1.4-linux-x86_64.tar.gz \
-  > dist/Flora-0.1.4-linux-x86_64.tar.gz.sha256
+sha256sum dist/Flora-0.1.5-linux-x86_64.tar.gz \
+  > dist/Flora-0.1.5-linux-x86_64.tar.gz.sha256
 ```
 
 验证：
 
 ```bash
 cd dist
-sha256sum -c Flora-0.1.4-linux-x86_64.tar.gz.sha256
+sha256sum -c Flora-0.1.5-linux-x86_64.tar.gz.sha256
 ```
 
 ## 发布到公开 GitHub 仓库
@@ -386,11 +386,11 @@ cp docs/repository-templates/public/README_zh-CN.md /path/to/Flora-public/README
 使用 GitHub CLI：
 
 ```bash
-gh release create v0.1.4 \
-  dist/Flora-0.1.4-linux-x86_64.tar.gz \
-  dist/Flora-0.1.4-linux-x86_64.tar.gz.sha256 \
+gh release create v0.1.5 \
+  dist/Flora-0.1.5-linux-x86_64.tar.gz \
+  dist/Flora-0.1.5-linux-x86_64.tar.gz.sha256 \
   --repo brilliantlee2/Flora \
-  --title "Flora v0.1.4" \
+  --title "Flora v0.1.5" \
   --generate-notes
 ```
 
