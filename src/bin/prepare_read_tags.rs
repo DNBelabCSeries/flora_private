@@ -1,8 +1,11 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use flate2::read::MultiGzDecoder;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -10,6 +13,7 @@ use clap::Parser;
     about = "Prepare Sockeye-style read tag table from Flora assigned reads"
 )]
 struct Cli {
+    /// Assigned reads (.csv, .tsv, or either compressed with gzip)
     #[arg(long)]
     input: PathBuf,
 
@@ -41,15 +45,32 @@ pub fn main() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let delimiter = if cli.input.extension().and_then(|x| x.to_str()) == Some("csv") {
+    let compressed = cli
+        .input
+        .extension()
+        .and_then(|extension| extension.to_str())
+        == Some("gz");
+    let extension = if compressed {
+        cli.input
+            .file_stem()
+            .and_then(|name| Path::new(name).extension())
+    } else {
+        cli.input.extension()
+    };
+    let delimiter = if extension.and_then(|suffix| suffix.to_str()) == Some("csv") {
         b','
     } else {
         b'\t'
     };
+    let file = File::open(&cli.input).with_context(|| format!("read {}", cli.input.display()))?;
+    let input: Box<dyn Read> = if compressed {
+        Box::new(MultiGzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
-        .from_path(&cli.input)
-        .with_context(|| format!("read {}", cli.input.display()))?;
+        .from_reader(input);
     let headers = reader.headers()?.clone();
 
     let read_idx = required_idx(&headers, &cli.read_id_col)?;
@@ -119,4 +140,73 @@ fn required_idx(headers: &csv::StringRecord, name: &str) -> Result<usize> {
 
 fn clean(value: Option<&str>) -> String {
     value.unwrap_or("").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::{fs, io::Write};
+
+    #[test]
+    fn plain_and_gzip_assignments_produce_the_same_tags() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let expected = concat!(
+            "read_id\tcell_id\tbarcode_5p\tbarcode_3p\tbarcode_dual\tumi_primary\tumi_backup\tumi_for_clustering\n",
+            "q1\tcell_1\t\tBC3\t+BC3\t\tU3\tU3\n",
+            "q2\tcell_2\tBC5\t\tBC5+\tU5\tU3\tU5\n",
+        );
+        let rows = [
+            [
+                "read_id",
+                "cell_id",
+                "putative_umi_5p",
+                "putative_umi",
+                "BC5n",
+                "BC3n",
+            ],
+            ["q1", "cell_1", "", "", "", "BC3"],
+            [" q1 ", " cell_1 ", "", " U3 ", "", " BC3 "],
+            ["q1", "other_cell", "different", "", "BC5", ""],
+            ["q2", "cell_2", "U5", "U3", "BC5", ""],
+        ];
+        for (delimiter, extension) in [(b',', "csv"), (b'\t', "tsv")] {
+            let mut writer = csv::WriterBuilder::new()
+                .delimiter(delimiter)
+                .from_writer(Vec::new());
+            for row in rows {
+                writer.write_record(row)?;
+            }
+            let table = writer.into_inner()?;
+            for gzip in [false, true] {
+                let name = if gzip {
+                    format!("assignments.{extension}.gz")
+                } else {
+                    format!("assignments.{extension}")
+                };
+                let input = directory.path().join(name);
+                let output = directory.path().join("tags.tsv");
+                if gzip {
+                    let mut file = fs::File::create(&input)?;
+                    for chunk in table.chunks(table.len() / 2) {
+                        let mut encoder = GzEncoder::new(&mut file, Compression::fast());
+                        encoder.write_all(chunk)?;
+                        encoder.finish()?;
+                    }
+                } else {
+                    fs::write(&input, &table)?;
+                }
+                run(Cli::try_parse_from([
+                    "prepare_read_tags",
+                    "--input",
+                    input.to_str().unwrap(),
+                    "--output",
+                    output.to_str().unwrap(),
+                ])?)
+                .with_context(|| format!("convert {}", input.display()))?;
+                assert_eq!(fs::read_to_string(output)?, expected, "{}", input.display());
+            }
+        }
+        Ok(())
+    }
 }

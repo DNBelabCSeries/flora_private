@@ -118,6 +118,13 @@ Bonefish 需要重新读取 cDNA，请加 `--save-intermediate` 或 `--full-outp
 实验版。该重试缩短了 9011 子集的比对时间，同时改变了部分剪接链和独立组装后的
 逐 read 指派。Flora 会在参数 TSV 中记录是否启用。
 
+单物种和混合物种的 ONT 轻量全流程默认在写出带 GN/TX 标签的 BAM 时添加 CB/UR，
+省去 `alignment/<sample>.filtered.cb_ur.sorted.bam` 和索引。临时盘需要为 SQLite
+标签索引预留空间。若要在轻量模式下生成单独的 CB/UR BAM，请加
+`--no-ont-inline-cb-ur`。该 BAM 仍按轻量模式的规则清理。
+`--ont-inline-cb-ur` 可在同一模式下显式启用内联标签。在 ONT 流程中，`--save-intermediate`
+和 `--full-output` 会生成并保留单独的 CB/UR BAM 和索引。
+
 流程的大型临时文件默认放在 `<out-dir>/.flora-scratch`。可用
 `--ont-temp-dir /path/to/scratch` 选择单独的工作盘。Barcode/UMI 细胞分配会在
 此处暂存 read 表并对 UMI 精确去重，输入较大时需要预留更多磁盘空间。ONT 指派日志
@@ -235,6 +242,10 @@ nohup ./flora \
 
 默认轻量模式在流程成功完成后清理可重建的逐 read 表、分配 TSV 以及加标签前的
 比对 BAM 和索引。`alignment/` 变空时也会移除。下游分析请用 `matrix/` 中的最终 BAM 和索引。
+
+默认轻量全流程从临时目录顺序回读过滤后的 reads，省去
+`upstream/ReadIDs_UMI_BC_clean.csv`。逐 read 细胞指派表在临时目录中压缩保存，
+生成 BAM 标签表后即清理。要保留上游逐 read CSV，可使用 `--save-intermediate`。
 
 | 选项 | 作用 |
 | --- | --- |

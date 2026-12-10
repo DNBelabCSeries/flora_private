@@ -130,6 +130,15 @@ experimental Bonefish 0.5.0 binary from the seam-retry A/B test. It supports
 subset and changed some splice chains and read assignments after independent
 assembly. Flora records the selected retry mode in the parameters TSV.
 
+Full single- and mixed-species ONT workflows apply CB/UR tags by default in
+light-output mode while writing the GN/TX-tagged BAM. This skips
+`alignment/<sample>.filtered.cb_ur.sorted.bam` and its index. Reserve scratch
+space for the SQLite read-tag index. Use `--no-ont-inline-cb-ur` to generate
+the separate CB/UR BAM in light mode. Standard light-output cleanup applies.
+`--ont-inline-cb-ur` explicitly selects inline tagging in this mode. In ONT
+runs, `--save-intermediate` and `--full-output` generate and retain the
+separate CB/UR BAM and its index.
+
 Large temporary files use `<out-dir>/.flora-scratch` by default. Use
 `--ont-temp-dir /path/to/scratch` to select a separate filesystem. Barcode/UMI
 cell assignment uses this directory for temporary read tables and exact UMI
@@ -259,6 +268,11 @@ After a successful run, default light output removes reproducible read-level
 tables, assignment TSVs, and the pre-tagging aligned BAM/index. An empty
 `alignment/` directory is also removed. Use the final BAM and its index in
 `matrix/` for downstream alignment analysis.
+
+In the default light full workflow, Flora replays clean reads from scratch and
+omits `upstream/ReadIDs_UMI_BC_clean.csv`. The read-assignment table is
+compressed in scratch and removed after the BAM tag table is ready. Use
+`--save-intermediate` to retain the upstream CSVs.
 
 | Option | Effect |
 | --- | --- |

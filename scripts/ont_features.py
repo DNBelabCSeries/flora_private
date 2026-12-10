@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext
 import csv
 from dataclasses import dataclass
 from functools import lru_cache
@@ -34,6 +35,12 @@ REFERENCE_CONTAINER = "ontresearch/wf-single-cell:shab5b0dea0efc4685f74c8b4f91c9
 REFERENCE_WITHDRAWN = True
 EXCLUDED_CLASSES = {"i", "y", "p", "s"}
 BATCH_SIZE = 10000
+READ_TAG_CACHE_KIB = 32768
+READ_TAG_COLUMNS = (
+    "read_id", "cell_id", "umi_for_clustering", "barcode_dual",
+    "barcode_5p", "barcode_3p", "umi_primary", "umi_backup",
+)
+BAM_READ_TAGS = ("CB", "UR", "CR", "C5", "C3", "U5", "U3")
 
 
 @dataclass(frozen=True)
@@ -158,6 +165,93 @@ def lookup_batch(db, table, names, chrom=None):
     # Read requests in key order for locality; one join per batch, not one SELECT/read.
     rows = db.execute("SELECT r.read_id,g.mapq FROM lookup_reads r CROSS JOIN genome g ON g.read_id=r.read_id")
     return {row[0]: row[1:] for row in rows}
+
+
+def iter_valid_read_tags(path):
+    with open(path, encoding="utf-8", newline="") as handle:
+        rows = csv.reader(handle, delimiter="\t", strict=True)
+        header = next(rows, [])
+        try:
+            columns = [header.index(name) for name in READ_TAG_COLUMNS]
+        except ValueError as error:
+            raise ValueError(f"Missing read tag column in {path}: {error}") from error
+        for row in rows:
+            if not row:
+                continue
+            if len(row) != len(header):
+                raise ValueError(f"Invalid number of read tag columns in {path} at line {rows.line_num}")
+            values = tuple(row[index].strip() for index in columns)
+            if all(values[:3]):
+                yield values
+
+
+@contextmanager
+def open_read_tag_index(tags_path, db_path):
+    """Index the first valid tag row per read in a disposable, bounded-cache database."""
+    started = time.monotonic()
+    with closing(sqlite3.connect(db_path)) as db:
+        # This database is built from scratch, outside the GN/TX duplicate-check transaction.
+        journal_mode = db.execute("PRAGMA journal_mode=OFF").fetchone()[0]
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute(f"PRAGMA cache_size=-{READ_TAG_CACHE_KIB}")
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("""
+            CREATE TABLE read_tags (
+                read_id TEXT PRIMARY KEY, cb TEXT, ur TEXT, cr TEXT,
+                c5 TEXT, c3 TEXT, u5 TEXT, u3 TEXT
+            ) WITHOUT ROWID
+        """)
+        with closing(iter_valid_read_tags(tags_path)) as rows:
+            while batch := list(itertools.islice(rows, BATCH_SIZE)):
+                db.executemany("INSERT OR IGNORE INTO read_tags VALUES (?,?,?,?,?,?,?,?)", batch)
+                db.commit()
+        count = db.total_changes
+    log(f"Stage index_read_tags elapsed: {time.monotonic() - started:.2f}s; "
+        f"reads={count}; bytes={Path(db_path).stat().st_size}; "
+        f"cache_KiB={READ_TAG_CACHE_KIB}; journal_mode={journal_mode}")
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute(f"PRAGMA cache_size=-{READ_TAG_CACHE_KIB}")
+        db.execute("PRAGMA temp_store=FILE")
+        yield db
+
+
+@lru_cache(maxsize=16)
+def read_tag_lookup_sql(count):
+    placeholders = ",".join("?" for _ in range(count))
+    return f"SELECT * FROM read_tags WHERE read_id IN ({placeholders})"
+
+
+def lookup_read_tags(db, names):
+    keys = sorted(set(names))
+    max_variables = db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(db, "getlimit") else 999
+    chunk_size = min(BATCH_SIZE, max_variables)
+    result = {}
+    for start in range(0, len(keys), chunk_size):
+        chunk = keys[start:start + chunk_size]
+        result.update((row[0], row[1:]) for row in db.execute(read_tag_lookup_sql(len(chunk)), chunk))
+    return result
+
+
+def apply_read_tags(record, values):
+    updates = {tag: value for tag, value in zip(BAM_READ_TAGS, values) if value}
+    if not any(record.has_tag(tag) for tag in updates):
+        for tag, value in updates.items():
+            record.set_tag(tag, value, value_type="Z", replace=False)
+        return
+    # The native tagger updates existing Z tags in place and appends new ones.
+    tags = []
+    for tag, value, kind in record.get_tags(with_value_type=True):
+        if tag in updates:
+            if kind != "Z":
+                raise ValueError(f"Cannot replace non-string {tag} tag on read {record.query_name}")
+            value = updates.pop(tag)
+        elif kind == "I" and value < 0:
+            # Pysam's bulk tag reader may expose unsigned BAM integers as signed.
+            value += 1 << 32
+        tags.append((tag, value) if kind == "B" else (tag, value, kind))
+    tags.extend((tag, value, "Z") for tag, value in updates.items())
+    record.set_tags(tags)
 
 
 def validate_read_ids(db, names):
@@ -477,7 +571,7 @@ def remap_chromosome(db, bam_path, chrom, fasta, output, threads):
 
 
 def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_tsv, min_mapq, threads,
-                             feature_lookup=None):
+                             feature_lookup=None, read_tag_db=None):
     import pysam
     from collections import Counter
 
@@ -485,6 +579,7 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
     started = time.monotonic()
     processed = 0
     lookup_seconds = 0.0
+    tag_lookup_seconds = 0.0
     last_progress = started
     log("Starting tagged_assignment_output: bounded batches, primary records only")
     db.execute("CREATE TABLE IF NOT EXISTS counted_reads(read_id TEXT PRIMARY KEY) WITHOUT ROWID")
@@ -493,6 +588,13 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
             open(gene_tsv, "w") as genes, open(transcript_tsv, "w") as transcripts:
         primary = (r for r in source if not (r.is_secondary or r.is_supplementary or r.is_unmapped))
         while batch := list(itertools.islice(primary, BATCH_SIZE)):
+            if read_tag_db is not None:
+                phase = time.monotonic()
+                read_tags = lookup_read_tags(read_tag_db, (r.query_name for r in batch))
+                batch = [r for r in batch if r.query_name in read_tags]
+                tag_lookup_seconds += time.monotonic() - phase
+                if not batch:
+                    continue
             phase = time.monotonic()
             validate_read_ids(db, [r.query_name for r in batch])
             by_chrom = {}
@@ -505,6 +607,8 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
             gene_lines, tx_lines = [], []
             for record in batch:
                 rid = record.query_name
+                if read_tag_db is not None:
+                    apply_read_tags(record, read_tags[rid])
                 gene, tx, reason = features[record.reference_name].get(rid, ("-", "-", "no_reference_candidate"))
                 status = "Assigned" if gene != "-" else (
                     "Unassigned_mapq" if record.mapping_quality < min_mapq else "Unassigned_no_features")
@@ -529,6 +633,8 @@ def write_tagged_assignments(db, tagged_bam, output_bam, gene_tsv, transcript_ts
             if processed % 1000000 == 0 or now - last_progress >= 30:
                 log(f"tagged_assignment_output: {processed} reads, {processed / max(now - started, 0.001):.0f} reads/s")
                 last_progress = now
+    if read_tag_db is not None:
+        log(f"Stage batched_read_tag_lookup elapsed: {tag_lookup_seconds:.2f}s (included in tagged_assignment_output)")
     log(f"Stage batched_feature_lookup elapsed: {lookup_seconds:.2f}s (included in tagged_assignment_output)")
     log(f"Stage tagged_assignment_output elapsed: {time.monotonic() - started:.2f}s; reads={processed}")
     started = time.monotonic()
@@ -614,10 +720,14 @@ def run(args):
                         shutil.move(str(directory), str(saved_run / directory.name))
                     else:
                         shutil.rmtree(directory)
-            with ChromosomeFeatureLookup(feature_paths) as feature_lookup:
-                stats = write_tagged_assignments(db, args.tagged_bam, args.output_bam, args.gene_assigns,
+            read_tags = getattr(args, "read_tags", None)
+            source_bam = args.bam if read_tags is not None else args.tagged_bam
+            tag_index = (open_read_tag_index(read_tags, root / "read_tags.sqlite")
+                         if read_tags is not None else nullcontext())
+            with ChromosomeFeatureLookup(feature_paths) as feature_lookup, tag_index as read_tag_db:
+                stats = write_tagged_assignments(db, source_bam, args.output_bam, args.gene_assigns,
                                                  args.transcript_assigns, args.mapq, args.threads,
-                                                 feature_lookup=feature_lookup)
+                                                 feature_lookup=feature_lookup, read_tag_db=read_tag_db)
             (out / "assignment_summary.json").write_text(json.dumps(stats, indent=2) + "\n")
         except (OSError, sqlite3.DatabaseError, subprocess.CalledProcessError):
             log_disk_space("Scratch free space at failure", root)
@@ -630,8 +740,11 @@ def run(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("bam", "tagged-bam", "genome", "gtf", "output-dir", "output-bam", "gene-assigns", "transcript-assigns"):
+    for name in ("bam", "genome", "gtf", "output-dir", "output-bam", "gene-assigns", "transcript-assigns"):
         p.add_argument(f"--{name}", required=True, type=Path)
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--tagged-bam", type=Path, help="Existing CB/UR-tagged BAM")
+    source.add_argument("--read-tags", type=Path, help="Index the read tags TSV in scratch and tag the input BAM inline")
     p.add_argument("--sample", required=True)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--mapq", type=int, default=30)

@@ -4,7 +4,7 @@ import pandas as pd
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True, help="输入表格，支持 .tsv/.csv")
+    parser.add_argument("--input", required=True, help="输入表格，支持 .tsv/.csv 及对应的 .gz 文件")
     parser.add_argument("--output", required=True, help="输出 TSV")
     parser.add_argument("--read-id-col", default="read_id")
     parser.add_argument("--cell-col", default="cell_id")
@@ -16,7 +16,7 @@ def parse_args():
 
 
 def read_table(path):
-    if path.endswith(".csv"):
+    if path.endswith((".csv", ".csv.gz")):
         return pd.read_csv(path)
     return pd.read_csv(path, sep="\t")
 
