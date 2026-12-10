@@ -368,6 +368,18 @@ cleanup_alignment_stream() {
   fi
 }
 
+cleanup_assignment_scratch() {
+  [[ -n "${ASSIGNMENT_SCRATCH:-}" ]] || return 0
+  rm -f -- "${ASSIGNMENT_SCRATCH}/read_assigned_cell.csv.gz" || return
+  rmdir -- "${ASSIGNMENT_SCRATCH}" || return
+  ASSIGNMENT_SCRATCH=""
+}
+
+cleanup_workflow() {
+  cleanup_alignment_stream || true
+  cleanup_assignment_scratch || true
+}
+
 cleanup_large_intermediates() {
   local path
   local paths=(
@@ -851,6 +863,8 @@ GENE_LOG="${LOG_DIR}/04_gene.log"
 ISOFORM_LOG="${LOG_DIR}/05_isoform.log"
 QC_LOG="${LOG_DIR}/06_qc.log"
 ALIGNED_BAM="${ALIGN_DIR}/${SAMPLE_ID}.aligned.sorted.bam"
+READ_ASSIGNED_CELL="${UPSTREAM_DIR}/read_assigned_cell.csv"
+ASSIGNMENT_SCRATCH=""
 ALIGNMENT_STREAMING=0
 ALIGNMENT_STREAM_ACTIVE=0
 ALIGNMENT_STREAM_PID=""
@@ -869,7 +883,7 @@ if [[ "${UPSTREAM_ONLY}" -eq 0 && "${ALIGNMENT_STREAMING}" -eq 1 ]]; then
   mkfifo "${ALIGNMENT_FASTQ}"
   exec 9<>"${ALIGNMENT_FASTQ}"
   ALIGNMENT_STREAM_ACTIVE=1
-  trap cleanup_alignment_stream EXIT
+  trap cleanup_workflow EXIT
   ALIGNMENT_STAGE_TS=$(date +%s)
   log "Streaming trimmed cDNA reads directly to ${GENOME_ALIGNER} (no alignment FASTQ on disk)"
   (
@@ -912,6 +926,12 @@ MAIN_ARGS=(
 if [[ "${UPSTREAM_ONLY}" -eq 0 ]]; then
   MAIN_ARGS+=(--alignment-fastq "${ALIGNMENT_FASTQ}")
 fi
+if [[ "${ALIGNMENT_STREAM_ACTIVE}" -eq 1 && -x "${FLORA_BIN}" ]]; then
+  ASSIGNMENT_SCRATCH="$(mktemp -d "${ONT_TEMP_DIR}/flora-assignment.XXXXXX")"
+  READ_ASSIGNED_CELL="${ASSIGNMENT_SCRATCH}/read_assigned_cell.csv.gz"
+  MAIN_ARGS+=(--skip-clean-csv --assignment-output "${READ_ASSIGNED_CELL}")
+  log "Temporary read assignment table: ${READ_ASSIGNED_CELL}"
+fi
 if [[ -n "${PAIR_MIN}" ]]; then
   MAIN_ARGS+=(--PAIR_MIN "${PAIR_MIN}")
 fi
@@ -951,11 +971,10 @@ fi
 python3 "$(python_asset "${DOWNSTREAM_DIR}/generate_knee_plots.py")" "${KNEE_ARGS[@]}" 2>&1 | tee -a "${UPSTREAM_LOG}"
 step_end "Step 1/6"
 
-READ_ASSIGNED_CELL="${UPSTREAM_DIR}/read_assigned_cell.csv"
 BARCODE_VALIDITY_SUMMARY="${UPSTREAM_DIR}/barcode_validity_summary.tsv"
 CELL_READS_FASTQ="${UPSTREAM_DIR}/cell_reads.fastq.gz"
 MATCHED_READS_FASTQ="${UPSTREAM_DIR}/matched_reads.fastq.gz"
-require_file "${READ_ASSIGNED_CELL}" "read_assigned_cell.csv"
+require_file "${READ_ASSIGNED_CELL}" "assigned read table"
 require_file "${BARCODE_VALIDITY_SUMMARY}" "barcode_validity_summary.tsv"
 if [[ "${SKIP_CELL_FASTQ}" -eq 0 ]]; then
   require_file "${CELL_READS_FASTQ}" "cell_reads.fastq.gz"
@@ -995,7 +1014,6 @@ if [[ "${ALIGNMENT_STREAMING}" -eq 1 ]]; then
   ALIGNMENT_STREAM_PID=""
   rm -f "${ALIGNMENT_FASTQ}"
   ALIGNMENT_STREAM_ACTIVE=0
-  trap - EXIT
 else
   require_file "${ALIGNMENT_FASTQ}" "barcode/UMI-trimmed alignment FASTQ"
   ALIGNMENT_STAGE_TS=$(date +%s)
@@ -1018,6 +1036,10 @@ pushd "${ALIGN_DIR}" >/dev/null
 run_stage prepare_read_tags "${DOWNSTREAM_DIR}/prepare_read_tags.py" \
   --input "${READ_ASSIGNED_CELL}" \
   --output "${SAMPLE_ID}.read_tags.tsv" 2>&1 | tee "${TAG_LOG}"
+if [[ -n "${ASSIGNMENT_SCRATCH}" ]]; then
+  require_file "${UPSTREAM_DIR}/barcode_to_cell.csv" "barcode-to-cell table"
+  cleanup_assignment_scratch
+fi
 
 if [[ "${FEATURE_BACKEND}" == "ont" || "${GENE_TAGGING_BACKEND}" != "rust" ]]; then
   run_stage add_cb_ur_tags "${DOWNSTREAM_DIR}/add_cb_ur_tags.py" \
@@ -1286,13 +1308,15 @@ BUILD_REPORT_ARGS=(
   --barcode-counts-5p-tsv "${UPSTREAM_DIR}/barcode_counts_5p.tsv"
   --whitelist-3p "${UPSTREAM_DIR}/whitelist_3p.csv"
   --whitelist-5p "${UPSTREAM_DIR}/whitelist_5p.csv"
-  --read-assigned-cell "${READ_ASSIGNED_CELL}"
   --barcode-to-cell "${UPSTREAM_DIR}/barcode_to_cell.csv"
   --knee-plot-3p "${UPSTREAM_DIR}/knee_plot_3p.png"
   --knee-plot-5p "${UPSTREAM_DIR}/knee_plot_5p.png"
   --saturation-png "${SAMPLE_ID}.saturation_curves.png"
   --rna-violin-png "${SAMPLE_ID}.rna_violin_plot.png"
 )
+if [[ -f "${READ_ASSIGNED_CELL}" ]]; then
+  BUILD_REPORT_ARGS+=(--read-assigned-cell "${READ_ASSIGNED_CELL}")
+fi
 if [[ "${SKIP_GLYCINE}" -eq 1 ]]; then
   BUILD_REPORT_ARGS+=(--skip-glycine)
 else

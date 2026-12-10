@@ -260,6 +260,11 @@ tables, assignment TSVs, and the pre-tagging aligned BAM/index. An empty
 `alignment/` directory is also removed. Use the final BAM and its index in
 `matrix/` for downstream alignment analysis.
 
+In the default light full workflow, Flora replays clean reads from scratch and
+omits `upstream/ReadIDs_UMI_BC_clean.csv`. The read-assignment table is
+compressed in scratch and removed after the BAM tag table is ready. Use
+`--save-intermediate` to retain the upstream CSVs.
+
 | Option | Effect |
 | --- | --- |
 | `--save-intermediate` | Save `alignment/<sample>.cdna.fastq.gz`, the pre-tagging BAM/index, and other workflow intermediates. |

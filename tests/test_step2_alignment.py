@@ -145,6 +145,9 @@ ALIGNMENT_STREAMING=1
 GENOME_ALIGNER=bonefish
 ALIGNMENT_FASTQ=input.pipe
 ALIGN_LOG=alignment.log
+ASSIGNMENT_SCRATCH=assignments
+mkdir "$ASSIGNMENT_SCRATCH"
+touch "$ASSIGNMENT_SCRATCH/read_assigned_cell.csv.gz"
 log() { :; }
 run_alignment_pipeline() {
   if [[ "$1" == input.pipe && "$FAIL_AFTER_EOF" == 1 ]]; then cat "$1" >/dev/null; fi
@@ -172,6 +175,7 @@ wait "$ALIGNMENT_STREAM_PID"
                     self.assertEqual(process.returncode, 31, errors)
                     self.assertIn("synthetic mapper failure", output)
                     self.assertFalse((Path(work) / "input.pipe").exists())
+                    self.assertFalse((Path(work) / "assignments").exists())
 
     def test_bonefish_pin_only_applies_when_genome_alignment_uses_it(self):
         for runner in ("run_all.sh", "run_all_mixed_species.sh"):

@@ -236,6 +236,10 @@ nohup ./flora \
 默认轻量模式在流程成功完成后清理可重建的逐 read 表、分配 TSV 以及加标签前的
 比对 BAM 和索引。`alignment/` 变空时也会移除。下游分析请用 `matrix/` 中的最终 BAM 和索引。
 
+默认轻量全流程从临时目录顺序回读过滤后的 reads，省去
+`upstream/ReadIDs_UMI_BC_clean.csv`。逐 read 细胞指派表在临时目录中压缩保存，
+生成 BAM 标签表后即清理。要保留上游逐 read CSV，可使用 `--save-intermediate`。
+
 | 选项 | 作用 |
 | --- | --- |
 | `--save-intermediate` | 保留 `alignment/<sample>.cdna.fastq.gz`、加标签前的 BAM 和索引及其他中间文件。 |

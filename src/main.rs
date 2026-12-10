@@ -91,6 +91,12 @@ struct Cli {
     #[arg(long = "alignment-fastq", hide = true)]
     alignment_fastq: Option<PathBuf>,
 
+    #[arg(long = "skip-clean-csv", hide = true)]
+    skip_clean_csv: bool,
+
+    #[arg(long = "assignment-output", hide = true)]
+    assignment_output: Option<PathBuf>,
+
     #[arg(long = "save-intermediate", action = ArgAction::SetTrue)]
     save_intermediate: bool,
 
@@ -252,6 +258,8 @@ where
         skip_unmatched_fastq: skip_fastq,
         skip_cell_fastq: skip_fastq,
         alignment_fastq: cli.alignment_fastq,
+        write_clean_csv: !cli.skip_clean_csv,
+        assignment_path: cli.assignment_output,
         save_intermediate: cli.save_intermediate,
         save_correction_maps: cli.save_merge_debug,
     };

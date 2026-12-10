@@ -61,6 +61,8 @@ pub struct PipelineConfig {
     pub skip_cell_fastq: bool,
     pub alignment_fastq: Option<PathBuf>,
     pub save_intermediate: bool,
+    pub write_clean_csv: bool,
+    pub assignment_path: Option<PathBuf>,
     pub save_correction_maps: bool,
 }
 
@@ -185,6 +187,7 @@ struct GraphComponent {
 }
 
 struct AssignmentWriteSummary {
+    n_total_reads: usize,
     n_cells_before_min_reads: usize,
     n_assigned_reads: usize,
     cell_counts: HashMap<String, usize>,
@@ -317,11 +320,25 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
     drop(corrected);
     log_step_elapsed(4, 7, step_t0);
 
-    println!("[Flora] Step 5/7: writing clean read and pair tables");
+    println!("[Flora] Step 5/7: preparing clean reads and writing the pair table");
     let step_t0 = Instant::now();
-    let clean_path = config.out_dir.join("ReadIDs_UMI_BC_clean.csv");
-    let clean_reads_rows = write_clean_reads(&clean_path, &mut clean_candidates, &pair_counts)?;
-    drop(clean_candidates);
+    let kept_pairs: HashSet<_> = pair_counts
+        .iter()
+        .map(|pair| ordered_pair_refs(&pair.bc5n, &pair.bc3n))
+        .collect();
+    let mut clean_source = if config.write_clean_csv {
+        let path = config.out_dir.join("ReadIDs_UMI_BC_clean.csv");
+        let mut writer = csv::Writer::from_path(&path)?;
+        for row in kept_clean_reads(&mut clean_candidates, &kept_pairs)? {
+            writer.serialize(row?)?;
+        }
+        writer.flush()?;
+        drop(clean_candidates);
+        CleanReadSource::Csv(path)
+    } else {
+        println!("[Flora] Replaying kept reads from upstream scratch");
+        CleanReadSource::Candidates(clean_candidates, &kept_pairs)
+    };
     write_csv(config.out_dir.join("pair_counts_kept.csv"), &pair_counts)?;
     log_step_elapsed(5, 7, step_t0);
 
@@ -335,9 +352,13 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
     let top1_dominance = compute_top1_dominance(&pair_counts);
     let need_assigned_ids =
         !config.skip_matched_fastq || !config.skip_unmatched_fastq || !config.skip_cell_fastq;
+    let assignment_path = config
+        .assignment_path
+        .clone()
+        .unwrap_or_else(|| config.out_dir.join("read_assigned_cell.csv"));
     let assignment = write_assignments(
-        config.out_dir.join("read_assigned_cell.csv"),
-        &clean_path,
+        &assignment_path,
+        || clean_source.rows(),
         &barcode_to_cell,
         &top1_dominance,
         config.dominance_min,
@@ -345,6 +366,7 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
         config.min_reads_per_cell,
         need_assigned_ids,
     )?;
+    let clean_reads_rows = assignment.n_total_reads;
     let cell_read_stats = collect_cell_stats(&assignment.cell_counts);
     write_cell_stats(config.out_dir.join("cell_read_stats.csv"), &cell_read_stats)?;
     let kept_cells: HashSet<&str> = assignment.cell_counts.keys().map(String::as_str).collect();
@@ -379,7 +401,7 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
             &config.fastq_fns,
             config.batch_size,
             path,
-            (read_clean(&clean_path)?, clean_reads_rows),
+            (clean_source.rows()?, clean_reads_rows),
             &bc_fixed_3p,
             &umi_fixed_3p,
             &bc_fixed_5p,
@@ -387,6 +409,7 @@ pub fn run_pipeline(config: &PipelineConfig) -> Result<PipelineSummary> {
             trim_cache.as_mut(),
         )?;
     }
+    drop(clean_source);
     drop(trim_cache);
     let assigned_ids = assignment.assigned_ids.as_ref();
     if !config.skip_matched_fastq {
@@ -1043,42 +1066,52 @@ fn corrected_pair(row: &CorrectedRead) -> (String, String) {
     )
 }
 
-fn write_clean_reads(
-    path: &Path,
-    candidates: &mut RowSpool<CleanRead>,
-    pair_counts: &[PairCount],
-) -> Result<usize> {
-    let kept_pairs: HashSet<_> = pair_counts
-        .iter()
-        .map(|p| ordered_pair(&p.bc5n, &p.bc3n))
-        .collect();
-    let mut writer = csv::Writer::from_path(path)?;
-    let mut count = 0;
-    for row in candidates.reader()? {
-        let row = row?;
-        if row.bc5n.is_empty()
-            || row.bc3n.is_empty()
-            || kept_pairs.contains(&ordered_pair(&row.bc5n, &row.bc3n))
-        {
-            writer.serialize(&row)?;
-            count += 1;
-        }
-    }
-    writer.flush()?;
-    Ok(count)
+enum CleanReadSource<'a> {
+    Csv(PathBuf),
+    Candidates(RowSpool<CleanRead>, &'a HashSet<(&'a str, &'a str)>),
 }
 
-fn read_clean(path: &Path) -> Result<impl Iterator<Item = Result<CleanRead>>> {
-    let reader = csv::Reader::from_path(path)?;
-    Ok(reader.into_deserialize().map(|row| row.map_err(Into::into)))
+impl<'a> CleanReadSource<'a> {
+    fn rows(&mut self) -> Result<Box<dyn Iterator<Item = Result<CleanRead>> + 'a>> {
+        match self {
+            Self::Csv(path) => {
+                let reader = csv::Reader::from_path(path)?;
+                Ok(Box::new(
+                    reader.into_deserialize().map(|row| row.map_err(Into::into)),
+                ))
+            }
+            Self::Candidates(rows, kept) => Ok(Box::new(kept_clean_reads(rows, kept)?)),
+        }
+    }
+}
+
+fn kept_clean_reads<'a>(
+    candidates: &mut RowSpool<CleanRead>,
+    kept_pairs: &'a HashSet<(&'a str, &'a str)>,
+) -> Result<impl Iterator<Item = Result<CleanRead>> + 'a> {
+    Ok(candidates.reader()?.filter_map(move |row| match row {
+        Ok(ref row)
+            if !row.bc5n.is_empty()
+                && !row.bc3n.is_empty()
+                && !kept_pairs.contains(&ordered_pair_refs(&row.bc5n, &row.bc3n)) =>
+        {
+            None
+        }
+        row => Some(row.map_err(Into::into)),
+    }))
+}
+
+fn ordered_pair_refs<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 fn ordered_pair(a: &str, b: &str) -> (String, String) {
-    if a <= b {
-        (a.to_string(), b.to_string())
-    } else {
-        (b.to_string(), a.to_string())
-    }
+    let (first, second) = ordered_pair_refs(a, b);
+    (first.to_string(), second.to_string())
 }
 
 fn canonical_edge_umi_key(r: &CleanRead) -> String {
@@ -1738,9 +1771,9 @@ fn resolve_read_cell<'a>(
     None
 }
 
-fn write_assignments(
-    path: PathBuf,
-    clean_path: &Path,
+fn write_assignments<I: Iterator<Item = Result<CleanRead>>>(
+    path: &Path,
+    mut read_rows: impl FnMut() -> Result<I>,
     barcode_to_cell: &HashMap<String, String>,
     dom: &HashMap<String, Top1Dominance>,
     dominance_min: f64,
@@ -1748,17 +1781,27 @@ fn write_assignments(
     min_reads: usize,
     collect_assigned_ids: bool,
 ) -> Result<AssignmentWriteSummary> {
-    let file = File::create(&path).with_context(|| format!("write {}", path.display()))?;
-    write_assignments_to_writer(
-        file,
-        || read_clean(clean_path),
-        barcode_to_cell,
-        dom,
-        dominance_min,
-        absorb_unassigned_paired,
-        min_reads,
-        collect_assigned_ids,
-    )
+    let mut file = File::create(path).with_context(|| format!("write {}", path.display()))?;
+    let mut write_rows = |writer: &mut dyn Write| {
+        write_assignments_to_writer(
+            writer,
+            &mut read_rows,
+            barcode_to_cell,
+            dom,
+            dominance_min,
+            absorb_unassigned_paired,
+            min_reads,
+            collect_assigned_ids,
+        )
+    };
+    if path.extension().and_then(|value| value.to_str()) == Some("gz") {
+        let mut encoder = GzEncoder::new(BufWriter::new(file), Compression::fast());
+        let summary = write_rows(&mut encoder)?;
+        encoder.finish()?.flush()?;
+        Ok(summary)
+    } else {
+        write_rows(&mut file)
+    }
 }
 
 fn write_assignments_to_writer<W: Write, I: Iterator<Item = Result<CleanRead>>>(
@@ -1772,8 +1815,10 @@ fn write_assignments_to_writer<W: Write, I: Iterator<Item = Result<CleanRead>>>(
     collect_assigned_ids: bool,
 ) -> Result<AssignmentWriteSummary> {
     let mut all_counts: HashMap<&str, usize> = HashMap::default();
+    let mut n_total_reads = 0;
     for row in read_rows()? {
         let r = row?;
+        n_total_reads += 1;
         if let Some(cell) = resolve_read_cell(
             &r,
             barcode_to_cell,
@@ -1834,6 +1879,7 @@ fn write_assignments_to_writer<W: Write, I: Iterator<Item = Result<CleanRead>>>(
     }
     writer.flush()?;
     Ok(AssignmentWriteSummary {
+        n_total_reads,
         n_cells_before_min_reads,
         n_assigned_reads,
         cell_counts,
@@ -2081,6 +2127,8 @@ read2,3p,FAILED,,failed,\n"
             skip_cell_fastq: true,
             alignment_fastq: None,
             save_intermediate: false,
+            write_clean_csv: true,
+            assignment_path: None,
             save_correction_maps: false,
         };
         let mut corrected = RowSpool::new(path).unwrap();
@@ -2111,9 +2159,11 @@ read2,3p,FAILED,,failed,\n"
         }
         let (mut candidates, filtered, trimmed, pairs, stats) =
             filter_spooled_reads(&config, path, &mut corrected, first_pair_counts).unwrap();
-        let clean_path = path.join("clean.csv");
-        let count = write_clean_reads(&clean_path, &mut candidates, &pairs).unwrap();
-        let clean = read_clean(&clean_path)
+        let kept = pairs
+            .iter()
+            .map(|pair| ordered_pair_refs(&pair.bc5n, &pair.bc3n))
+            .collect();
+        let clean = kept_clean_reads(&mut candidates, &kept)
             .unwrap()
             .collect::<Result<Vec<_>>>()
             .unwrap();
@@ -2124,11 +2174,37 @@ read2,3p,FAILED,,failed,\n"
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].support_reads, 2);
         assert_eq!(pairs[0].support_umis, 1);
-        assert_eq!(count, 3);
         let ids: Vec<_> = clean.iter().map(|r| r.read_id.as_str()).collect();
         assert_eq!(ids, ["paired-first", "single", "paired-last"]);
         assert_eq!(clean[0].bc5n, "CCCCCCCCCCGGGGGGGGGG");
         assert_eq!(clean[0].bc3n, "TTTTTTTTTTAAAAAAAAAA");
+    }
+
+    #[test]
+    fn compact_clean_source_replays_exact_kept_reads() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut rows = RowSpool::new(scratch.path()).unwrap();
+        for row in [
+            clean_read("before", "B", "A"),
+            clean_read("dropped", "B", "C"),
+            clean_read("single", "", "C"),
+            clean_read("after", "A", "B"),
+        ] {
+            rows.push(&row).unwrap();
+        }
+        let kept = HashSet::from_iter([("A", "B")]);
+        let mut source = CleanReadSource::Candidates(rows, &kept);
+
+        for _ in 0..2 {
+            let names = source
+                .rows()
+                .unwrap()
+                .map(|r| r.map(|r| r.read_id))
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(names, ["before", "single", "after"]);
+        }
+        assert!(!scratch.path().join("ReadIDs_UMI_BC_clean.csv").exists());
     }
 
     #[test]
@@ -2156,6 +2232,7 @@ read2,3p,FAILED,,failed,\n"
         )
         .unwrap();
 
+        assert_eq!(summary.n_total_reads, 3);
         assert_eq!(summary.n_cells_before_min_reads, 2);
         assert_eq!(summary.n_assigned_reads, 2);
         assert_eq!(summary.cell_counts["cell_000001"], 2);
