@@ -130,13 +130,14 @@ experimental Bonefish 0.5.0 binary from the seam-retry A/B test. It supports
 subset and changed some splice chains and read assignments after independent
 assembly. Flora records the selected retry mode in the parameters TSV.
 
-To test inline barcode and UMI tagging, add `--ont-inline-cb-ur` to a single-
-or mixed-species ONT workflow command in light-output mode. Flora uses the read
-tags TSV when writing the GN/TX-tagged BAM, saving the space for
-`alignment/<sample>.filtered.cb_ur.sorted.bam` and its index. Allow space in the
-scratch directory for the SQLite read-tag index. The option is experimental
-and incompatible with `--feature-backend legacy`, `--full-output`,
-`--save-intermediate`, and `--upstream-only`.
+Full single- and mixed-species ONT workflows apply CB/UR tags by default in
+light-output mode while writing the GN/TX-tagged BAM. This skips
+`alignment/<sample>.filtered.cb_ur.sorted.bam` and its index. Reserve scratch
+space for the SQLite read-tag index. Use `--no-ont-inline-cb-ur` to generate
+the separate CB/UR BAM in light mode. Standard light-output cleanup applies.
+`--ont-inline-cb-ur` explicitly selects inline tagging in this mode. In ONT
+runs, `--save-intermediate` and `--full-output` generate and retain the
+separate CB/UR BAM and its index.
 
 Large temporary files use `<out-dir>/.flora-scratch` by default. Use
 `--ont-temp-dir /path/to/scratch` to select a separate filesystem. Barcode/UMI

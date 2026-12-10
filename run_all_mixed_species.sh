@@ -55,7 +55,7 @@ Usage:
     [--gene-assign-chunk-size 200000] \
     [--gene-tagging-backend rust|legacy|validate] \
     [--feature-backend ont|legacy] \
-    [--ont-inline-cb-ur] \
+    [--ont-inline-cb-ur | --no-ont-inline-cb-ur] \
     [--ont-jobs 1] \
     [--ont-temp-dir /path/to/local_scratch] \
     [--stringtie-bin /path/to/stringtie] \
@@ -119,9 +119,9 @@ Notes:
       Use --ont-temp-dir to select another writable filesystem with free space.
       ONT 3.3.0 was withdrawn upstream. This comparison backend pins historical
       source d46f92121c79c28a02105cf2444029e91dc4b609 and StringTie 2.2.2.
-  18. --ont-inline-cb-ur is experimental. It adds CB/UR during ONT feature
-      assignment and skips the separate CB/UR BAM. Requires the light-output ONT
-      full workflow without --save-intermediate.
+  18. The light-output ONT full workflow adds CB/UR during feature assignment by
+      default. Use --no-ont-inline-cb-ur to write a separate CB/UR BAM.
+      --ont-inline-cb-ur explicitly selects inline tagging in that workflow.
 EOF
 }
 
@@ -498,7 +498,7 @@ GENE_ASSIGN_MAPQ=30
 GENE_ASSIGN_CHUNK_SIZE=200000
 GENE_TAGGING_BACKEND="rust"
 FEATURE_BACKEND="ont"
-ONT_INLINE_CB_UR=0
+ONT_INLINE_CB_UR="auto"
 ONT_JOBS=1
 ONT_TEMP_DIR=""
 STRINGTIE_OPTS="-c 2"
@@ -579,6 +579,7 @@ while [[ $# -gt 0 ]]; do
     --gene-tagging-backend) GENE_TAGGING_BACKEND="$2"; shift 2 ;;
     --feature-backend) FEATURE_BACKEND="$2"; shift 2 ;;
     --ont-inline-cb-ur) ONT_INLINE_CB_UR=1; shift ;;
+    --no-ont-inline-cb-ur) ONT_INLINE_CB_UR=0; shift ;;
     --ont-jobs) ONT_JOBS="$2"; shift 2 ;;
     --ont-temp-dir) ONT_TEMP_DIR="$2"; shift 2 ;;
     --stringtie-bin) STRINGTIE_BIN="${2:?--stringtie-bin requires an executable}"; shift 2 ;;
@@ -624,10 +625,16 @@ if [[ "${FEATURE_BACKEND}" != "ont" && "${FEATURE_BACKEND}" != "legacy" ]]; then
   echo "[ERROR] --feature-backend must be ont or legacy." >&2
   exit 1
 fi
-if [[ "${ONT_INLINE_CB_UR}" -eq 1 && ( "${FEATURE_BACKEND}" != "ont" ||
-      "${LIGHT_OUTPUT}" -eq 0 || "${SAVE_INTERMEDIATE}" -eq 1 || "${UPSTREAM_ONLY}" -eq 1 ) ]]; then
+if [[ "${FEATURE_BACKEND}" == "ont" && "${LIGHT_OUTPUT}" -eq 1 &&
+      "${SAVE_INTERMEDIATE}" -eq 0 && "${UPSTREAM_ONLY}" -eq 0 ]]; then
+  if [[ "${ONT_INLINE_CB_UR}" == auto ]]; then
+    ONT_INLINE_CB_UR=1
+  fi
+elif [[ "${ONT_INLINE_CB_UR}" == 1 ]]; then
   echo "[ERROR] --ont-inline-cb-ur requires a light-output ONT full workflow. Omit --save-intermediate, --full-output, and --upstream-only." >&2
   exit 1
+else
+  ONT_INLINE_CB_UR=0
 fi
 if [[ "${FEATURE_BACKEND}" == "ont" && "${CELL_GENE_MAX_READS_EXPLICIT}" -eq 0 ]]; then
   CELL_GENE_MAX_READS=0

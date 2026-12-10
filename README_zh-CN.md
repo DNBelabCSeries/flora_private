@@ -118,11 +118,12 @@ Bonefish 需要重新读取 cDNA，请加 `--save-intermediate` 或 `--full-outp
 实验版。该重试缩短了 9011 子集的比对时间，同时改变了部分剪接链和独立组装后的
 逐 read 指派。Flora 会在参数 TSV 中记录是否启用。
 
-要测试 ONT 内联 barcode 和 UMI 标签，可在单物种或混合物种的轻量全流程命令中加入
-`--ont-inline-cb-ur`。Flora 在写出带 GN/TX 标签的 BAM 时读取 read tags TSV，
-省去 `alignment/<sample>.filtered.cb_ur.sorted.bam` 及其索引的磁盘占用。
-临时盘需要为 SQLite 标签索引预留空间。此实验选项与 `--feature-backend legacy`、
-`--full-output`、`--save-intermediate` 和 `--upstream-only` 互斥。
+单物种和混合物种的 ONT 轻量全流程默认在写出带 GN/TX 标签的 BAM 时添加 CB/UR，
+省去 `alignment/<sample>.filtered.cb_ur.sorted.bam` 和索引。临时盘需要为 SQLite
+标签索引预留空间。若要在轻量模式下生成单独的 CB/UR BAM，请加
+`--no-ont-inline-cb-ur`。该 BAM 仍按轻量模式的规则清理。
+`--ont-inline-cb-ur` 可在同一模式下显式启用内联标签。在 ONT 流程中，`--save-intermediate`
+和 `--full-output` 会生成并保留单独的 CB/UR BAM 和索引。
 
 流程的大型临时文件默认放在 `<out-dir>/.flora-scratch`。可用
 `--ont-temp-dir /path/to/scratch` 选择单独的工作盘。Barcode/UMI 细胞分配会在

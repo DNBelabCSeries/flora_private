@@ -365,6 +365,13 @@ Flora 将结果写入 `--out-dir`，文件名以 `--sample-id` 为前缀。例�
 轻量模式成功完成后，Flora 会清理初始比对 BAM 和逐 read 指派表等中间文件，
 以及清理后为空的 `alignment/` 目录。
 
+单物种和混合物种的 ONT 轻量全流程默认在写出带 GN/TX 标签的 BAM 时添加 CB/UR，
+省去 `alignment/<sample>.filtered.cb_ur.sorted.bam` 和索引。临时盘需要为 SQLite
+标签索引预留空间。若要在轻量模式下生成单独的 CB/UR BAM，请加
+`--no-ont-inline-cb-ur`。该 BAM 仍按轻量模式的规则清理。
+`--ont-inline-cb-ur` 可在同一模式下显式启用内联标签。在 ONT 流程中，`--save-intermediate`
+和 `--full-output` 会生成并保留单独的 CB/UR BAM 和索引。
+
 - `--save-intermediate` 保留修剪后的 cDNA FASTQ、初始比对 BAM 等调试文件。
 - `--full-output` 还会在 `upstream/` 写出匹配、未匹配和已分到细胞的 FASTQ。
 - `--remove-final-bam` 在分析成功后删除 `alignment/` 和 `matrix/` 下流程生成的 BAM 和索引，包括最终带标签 BAM。对这些文件，删除优先于两个保留选项。`transcriptome/intermediates/` 中的 BAM 按中间文件保留设置处理。

@@ -252,6 +252,68 @@ log() { :; }
                 result = check()
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_ont_cb_ur_mode_controls_tagging_and_feature_input(self):
+        cases = (
+            ([], "inline"),
+            (["--light-output", "--full-pipeline", "--skip-isoform"], "inline"),
+            (["--ont-inline-cb-ur"], "inline"),
+            (["--no-ont-inline-cb-ur"], "tagged"),
+            (["--full-output"], "tagged"),
+            (["--save-intermediate"], "tagged"),
+            (["--feature-backend", "legacy"], "legacy"),
+            (["--upstream-only"], "upstream"),
+            (["--ont-inline-cb-ur", "--full-output"], "error"),
+            (["--save-intermediate", "--ont-inline-cb-ur"], "error"),
+            (["--ont-inline-cb-ur", "--feature-backend", "legacy"], "error"),
+            (["--upstream-only", "--ont-inline-cb-ur"], "error"),
+        )
+        settings = r'''
+log() { :; }
+step_start() { :; }
+step_end() { :; }
+run_stage() { printf 'stage=%s\n' "$1"; }
+python_asset() { printf '%s\n' "$1"; }
+python3() { printf 'feature-arg=%s\n' "$@"; }
+ALIGN_DIR="$PWD/alignment"
+MATRIX_DIR="$PWD/matrix"
+DOWNSTREAM_DIR="$PWD/scripts"
+TAG_LOG="$PWD/tag.log"
+GENE_LOG="$PWD/gene.log"
+READ_ASSIGNED_CELL=assigned.csv
+ASSIGNMENT_SCRATCH=
+mkdir -p "$ALIGN_DIR" "$MATRIX_DIR"
+printf 'inline=%s\n' "$ONT_INLINE_CB_UR"
+if [[ "$UPSTREAM_ONLY" -eq 1 ]]; then exit 0; fi
+'''
+        for runner in ("run_all.sh", "run_all_mixed_species.sh"):
+            source = (ROOT / runner).read_text()
+            start = source.index('FASTQ=""\n')
+            parsing = source[start:source.index('if [[ -n "${REF_DIR}" ]]; then', start)]
+            tagging_start = source.index('step_start\nlog "Step 3/6:')
+            tagging_end = source.index('step_end "Step 3/6"', tagging_start)
+            tagging = source[tagging_start:tagging_end]
+            feature_start = source.index('pushd "${MATRIX_DIR}" >/dev/null', tagging_end)
+            feature_end = source.index('\nelse\nif [[ "${GENE_TAGGING_BACKEND}"', feature_start)
+            feature_call = source[feature_start:feature_end] + "\nfi\n"
+            script = "set -euo pipefail\nusage() { :; }\n" + parsing + settings + tagging + feature_call
+            for args, mode in cases:
+                with self.subTest(runner=runner, args=args), tempfile.TemporaryDirectory() as work:
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", script, "workflow", *args], cwd=work, timeout=5,
+                        capture_output=True, text=True,
+                    )
+                    if mode == "error":
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("requires a light-output ONT full workflow", result.stderr)
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    calls = result.stdout.splitlines()
+                    self.assertIn(f"inline={int(mode == 'inline')}", calls)
+                    self.assertEqual("stage=prepare_read_tags" in calls, mode != "upstream")
+                    self.assertEqual("stage=add_cb_ur_tags" in calls, mode == "tagged")
+                    self.assertEqual("feature-arg=--read-tags" in calls, mode == "inline")
+                    self.assertEqual("feature-arg=--tagged-bam" in calls, mode == "tagged")
+
     def test_both_workflows_use_same_filter_and_inline_bai_for_each_mapper(self):
         for runner in ("run_all.sh", "run_all_mixed_species.sh"):
             source = (ROOT / runner).read_text()
