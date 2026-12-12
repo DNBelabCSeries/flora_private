@@ -385,14 +385,18 @@ After a successful light-output run, Flora removes intermediates such as the
 aligned BAM and read-level assignment tables, then removes an empty
 `alignment/` directory.
 
-Full single- and mixed-species ONT workflows apply CB/UR tags by default in
-light-output mode while writing the GN/TX-tagged BAM. This skips
-`alignment/<sample>.filtered.cb_ur.sorted.bam` and its index. Reserve scratch
-space for the SQLite read-tag index. Use `--no-ont-inline-cb-ur` to generate
-the separate CB/UR BAM in light mode. Standard light-output cleanup applies.
-`--ont-inline-cb-ur` explicitly selects inline tagging in this mode. In ONT
-runs, `--save-intermediate` and `--full-output` generate and retain the
-separate CB/UR BAM and its index.
+Single- and mixed-species ONT workflows write
+`alignment/<sample>.filtered.cb_ur.sorted.bam` and its index by default. In
+light-output mode, Flora removes both after GN/TX assignment and indexing
+succeed, before UMI clustering. Allow disk space for the intermediate BAM
+while GN/TX output is being written. The tagging stage loads the read tags
+into memory.
+
+In light-output mode, use `--ont-inline-cb-ur` to reduce tagger memory and
+avoid writing the separate BAM. Inline tagging uses a temporary SQLite
+read-tag index in the scratch directory. `--no-ont-inline-cb-ur` explicitly
+selects the separate BAM. In ONT runs, `--save-intermediate` and
+`--full-output` retain the separate CB/UR BAM and its index.
 
 - `--save-intermediate` retains debugging files, including the trimmed cDNA FASTQ and aligned BAM.
 - `--full-output` also writes matched, unmatched, and cell-assigned FASTQs under `upstream/`.

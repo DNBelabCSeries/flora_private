@@ -118,12 +118,14 @@ Bonefish 需要重新读取 cDNA，请加 `--save-intermediate` 或 `--full-outp
 实验版。该重试缩短了 9011 子集的比对时间，同时改变了部分剪接链和独立组装后的
 逐 read 指派。Flora 会在参数 TSV 中记录是否启用。
 
-单物种和混合物种的 ONT 轻量全流程默认在写出带 GN/TX 标签的 BAM 时添加 CB/UR，
-省去 `alignment/<sample>.filtered.cb_ur.sorted.bam` 和索引。临时盘需要为 SQLite
-标签索引预留空间。若要在轻量模式下生成单独的 CB/UR BAM，请加
-`--no-ont-inline-cb-ur`。该 BAM 仍按轻量模式的规则清理。
-`--ont-inline-cb-ur` 可在同一模式下显式启用内联标签。在 ONT 流程中，`--save-intermediate`
-和 `--full-output` 会生成并保留单独的 CB/UR BAM 和索引。
+单物种和混合物种的 ONT 流程默认先写出
+`alignment/<sample>.filtered.cb_ur.sorted.bam` 和索引。轻量模式在 GN/TX 回填和
+建索引成功后、UMI 聚类开始前删除这两个文件。GN/TX 写出期间需要给中间 BAM
+预留磁盘空间。打标签时会把 read 标签表加载到内存。
+
+轻量模式可加 `--ont-inline-cb-ur` 降低打标内存并省去中间 BAM，临时盘需预留
+SQLite 标签索引空间。`--no-ont-inline-cb-ur` 显式选择写出中间 BAM。在 ONT 流程中，
+`--save-intermediate` 和 `--full-output` 会保留这份 CB/UR BAM 和索引。
 
 流程的大型临时文件默认放在 `<out-dir>/.flora-scratch`。可用
 `--ont-temp-dir /path/to/scratch` 选择单独的工作盘。Barcode/UMI 细胞分配会在

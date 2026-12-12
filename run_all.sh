@@ -120,9 +120,11 @@ Notes:
       Use --ont-temp-dir to select another writable filesystem with free space.
       ONT 3.3.0 was withdrawn upstream. This comparison backend pins historical
       source d46f92121c79c28a02105cf2444029e91dc4b609 and StringTie 2.2.2.
-  18. The light-output ONT full workflow adds CB/UR during feature assignment by
-      default. Use --no-ont-inline-cb-ur to write a separate CB/UR BAM.
-      --ont-inline-cb-ur explicitly selects inline tagging in that workflow.
+  18. ONT writes a separate CB/UR BAM by default. In light-output mode Flora
+      removes the CB/UR BAM and its index after GN/TX output and indexing succeed.
+      Use --ont-inline-cb-ur in light-output mode to reduce peak tagging memory
+      by adding CB/UR tags during feature assignment. --no-ont-inline-cb-ur
+      explicitly selects the separate BAM.
 EOF
 }
 
@@ -497,7 +499,7 @@ GENE_ASSIGN_MAPQ=30
 GENE_ASSIGN_CHUNK_SIZE=200000
 GENE_TAGGING_BACKEND="rust"
 FEATURE_BACKEND="ont"
-ONT_INLINE_CB_UR="auto"
+ONT_INLINE_CB_UR=0
 ONT_JOBS=1
 ONT_TEMP_DIR=""
 STRINGTIE_OPTS="-c 2"
@@ -623,16 +625,11 @@ if [[ "${FEATURE_BACKEND}" != "ont" && "${FEATURE_BACKEND}" != "legacy" ]]; then
   echo "[ERROR] --feature-backend must be ont or legacy." >&2
   exit 1
 fi
-if [[ "${FEATURE_BACKEND}" == "ont" && "${LIGHT_OUTPUT}" -eq 1 &&
-      "${SAVE_INTERMEDIATE}" -eq 0 && "${UPSTREAM_ONLY}" -eq 0 ]]; then
-  if [[ "${ONT_INLINE_CB_UR}" == auto ]]; then
-    ONT_INLINE_CB_UR=1
-  fi
-elif [[ "${ONT_INLINE_CB_UR}" == 1 ]]; then
+if [[ "${ONT_INLINE_CB_UR}" -eq 1 ]] &&
+   [[ "${FEATURE_BACKEND}" != "ont" || "${LIGHT_OUTPUT}" -eq 0 ||
+      "${SAVE_INTERMEDIATE}" -eq 1 || "${UPSTREAM_ONLY}" -eq 1 ]]; then
   echo "[ERROR] --ont-inline-cb-ur requires a light-output ONT full workflow. Omit --save-intermediate, --full-output, and --upstream-only." >&2
   exit 1
-else
-  ONT_INLINE_CB_UR=0
 fi
 if [[ "${FEATURE_BACKEND}" == "ont" && "${CELL_GENE_MAX_READS_EXPLICIT}" -eq 0 ]]; then
   CELL_GENE_MAX_READS=0
@@ -1096,7 +1093,8 @@ if [[ "${FEATURE_BACKEND}" == "ont" ]]; then
   if [[ "${ONT_INLINE_CB_UR}" -eq 1 ]]; then
     ONT_ARGS=(--read-tags "${ALIGN_DIR}/${SAMPLE_ID}.read_tags.tsv")
   else
-    ONT_ARGS=(--tagged-bam "${ALIGN_DIR}/${SAMPLE_ID}.filtered.cb_ur.sorted.bam")
+    ONT_CB_UR_BAM="${ALIGN_DIR}/${SAMPLE_ID}.filtered.cb_ur.sorted.bam"
+    ONT_ARGS=(--tagged-bam "${ONT_CB_UR_BAM}")
   fi
   if [[ -n "${STRINGTIE_BIN}" ]]; then
     ONT_ARGS+=(--stringtie-bin "${STRINGTIE_BIN}")
@@ -1107,15 +1105,25 @@ if [[ "${FEATURE_BACKEND}" == "ont" ]]; then
   if [[ "${SAVE_INTERMEDIATE}" -eq 1 || "${LIGHT_OUTPUT}" -eq 0 ]]; then
     ONT_ARGS+=(--save-intermediate)
   fi
+  ONT_OUTPUT_BAM="${SAMPLE_ID}.filtered.cb_ur.gn.sorted.bam"
   python3 "$(python_asset "${DOWNSTREAM_DIR}/ont_features.py")" \
     --bam "${ALIGN_DIR}/${SAMPLE_ID}.aligned.sorted.bam" \
     --genome "${GENE_FASTA}" --gtf "${ISOFORM_GTF}" \
     --output-dir "${OUT_DIR}/transcriptome" --sample "${SAMPLE_ID}" \
-    --output-bam "${SAMPLE_ID}.filtered.cb_ur.gn.sorted.bam" \
+    --output-bam "${ONT_OUTPUT_BAM}" \
     --gene-assigns "${SAMPLE_ID}.filtered.read_gene_assigns.tsv" \
     --transcript-assigns "${SAMPLE_ID}.read_transcript_assigns.tsv" \
     --mapq "${GENE_ASSIGN_MAPQ}" --threads "${CLUSTER_THREADS}" --jobs "${ONT_JOBS}" \
     --stringtie-opts="${STRINGTIE_OPTS}" "${ONT_ARGS[@]}" 2>&1 | tee "${GENE_LOG}"
+
+  if [[ "${ONT_INLINE_CB_UR}" -eq 0 && "${LIGHT_OUTPUT}" -eq 1 && "${SAVE_INTERMEDIATE}" -eq 0 ]]; then
+    if [[ ! -s "${ONT_OUTPUT_BAM}" || ! -s "${ONT_OUTPUT_BAM}.bai" ]]; then
+      echo "[ERROR] Missing or empty GN/TX BAM or index: ${ONT_OUTPUT_BAM}" >&2
+      exit 1
+    fi
+    remove_intermediate "${ONT_CB_UR_BAM}"
+    remove_intermediate "${ONT_CB_UR_BAM}.bai"
+  fi
 else
 if [[ "${GENE_TAGGING_BACKEND}" != "rust" ]]; then
   run_stage assign_genes "${DOWNSTREAM_DIR}/assign_genes.py" \

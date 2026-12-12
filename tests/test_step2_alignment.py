@@ -254,12 +254,14 @@ log() { :; }
 
     def test_ont_cb_ur_mode_controls_tagging_and_feature_input(self):
         cases = (
-            ([], "inline"),
-            (["--light-output", "--full-pipeline", "--skip-isoform"], "inline"),
+            ([], "tagged"),
+            (["--light-output", "--full-pipeline", "--skip-isoform"], "tagged"),
             (["--ont-inline-cb-ur"], "inline"),
             (["--no-ont-inline-cb-ur"], "tagged"),
-            (["--full-output"], "tagged"),
-            (["--save-intermediate"], "tagged"),
+            (["--full-output"], "retained"),
+            (["--save-intermediate"], "retained"),
+            ([], "feature_failure"),
+            ([], "empty_index"),
             (["--feature-backend", "legacy"], "legacy"),
             (["--upstream-only"], "upstream"),
             (["--ont-inline-cb-ur", "--full-output"], "error"),
@@ -271,10 +273,30 @@ log() { :; }
 log() { :; }
 step_start() { :; }
 step_end() { :; }
-run_stage() { printf 'stage=%s\n' "$1"; }
+run_stage() {
+  printf 'stage=%s\n' "$1"
+  if [[ "$1" == add_cb_ur_tags ]]; then
+    printf 'bam\n' > "$TEST_CB_UR_BAM"
+    printf 'index\n' > "$TEST_CB_UR_BAM.bai"
+  fi
+}
 python_asset() { printf '%s\n' "$1"; }
-python3() { printf 'feature-arg=%s\n' "$@"; }
+python3() {
+  printf 'feature-arg=%s\n' "$@"
+  if [[ "$ONT_INLINE_CB_UR" -eq 0 ]]; then
+    [[ -s "$TEST_CB_UR_BAM" && -s "$TEST_CB_UR_BAM.bai" ]] || return 41
+  fi
+  local gn_bam="$SAMPLE_ID.filtered.cb_ur.gn.sorted.bam"
+  printf 'bam\n' > "$gn_bam"
+  if [[ "$TEST_CB_UR_MODE" == feature_failure ]]; then return 31; fi
+  if [[ "$TEST_CB_UR_MODE" == empty_index ]]; then
+    : > "$gn_bam.bai"
+  else
+    printf 'index\n' > "$gn_bam.bai"
+  fi
+}
 ALIGN_DIR="$PWD/alignment"
+TEST_CB_UR_BAM="$ALIGN_DIR/$SAMPLE_ID.filtered.cb_ur.sorted.bam"
 MATRIX_DIR="$PWD/matrix"
 DOWNSTREAM_DIR="$PWD/scripts"
 TAG_LOG="$PWD/tag.log"
@@ -295,24 +317,34 @@ if [[ "$UPSTREAM_ONLY" -eq 1 ]]; then exit 0; fi
             feature_start = source.index('pushd "${MATRIX_DIR}" >/dev/null', tagging_end)
             feature_end = source.index('\nelse\nif [[ "${GENE_TAGGING_BACKEND}"', feature_start)
             feature_call = source[feature_start:feature_end] + "\nfi\n"
-            script = "set -euo pipefail\nusage() { :; }\n" + parsing + settings + tagging + feature_call
+            helper_start = source.index("remove_intermediate() {")
+            cleanup_helper = source[helper_start:source.index("\n}\n", helper_start) + 3]
+            script = "set -euo pipefail\nusage() { :; }\n" + cleanup_helper + parsing + settings + tagging + feature_call
             for args, mode in cases:
-                with self.subTest(runner=runner, args=args), tempfile.TemporaryDirectory() as work:
+                with self.subTest(runner=runner, args=args, mode=mode), tempfile.TemporaryDirectory() as work:
                     result = subprocess.run(
                         ["/bin/bash", "-c", script, "workflow", *args], cwd=work, timeout=5,
-                        capture_output=True, text=True,
+                        capture_output=True, text=True, env={**os.environ, "TEST_CB_UR_MODE": mode},
                     )
                     if mode == "error":
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn("requires a light-output ONT full workflow", result.stderr)
                         continue
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    exit_code = {"feature_failure": 31, "empty_index": 1}.get(mode, 0)
+                    self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+                    if mode == "empty_index":
+                        self.assertIn("Missing or empty GN/TX BAM or index", result.stderr)
+                    writes_tagged_bam = mode in {"tagged", "retained", "feature_failure", "empty_index"}
                     calls = result.stdout.splitlines()
                     self.assertIn(f"inline={int(mode == 'inline')}", calls)
                     self.assertEqual("stage=prepare_read_tags" in calls, mode != "upstream")
-                    self.assertEqual("stage=add_cb_ur_tags" in calls, mode == "tagged")
+                    self.assertEqual("stage=add_cb_ur_tags" in calls, writes_tagged_bam)
                     self.assertEqual("feature-arg=--read-tags" in calls, mode == "inline")
-                    self.assertEqual("feature-arg=--tagged-bam" in calls, mode == "tagged")
+                    self.assertEqual("feature-arg=--tagged-bam" in calls, writes_tagged_bam)
+                    retained = writes_tagged_bam and mode != "tagged"
+                    for extension in (".bam", ".bam.bai"):
+                        bam = Path(work) / "alignment" / f"sample.filtered.cb_ur.sorted{extension}"
+                        self.assertEqual(bam.exists(), retained, result.stdout)
 
     def test_both_workflows_use_same_filter_and_inline_bai_for_each_mapper(self):
         for runner in ("run_all.sh", "run_all_mixed_species.sh"):
